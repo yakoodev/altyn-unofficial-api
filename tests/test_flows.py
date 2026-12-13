@@ -47,7 +47,10 @@ class FakeMiniApp:
                                              "submit": {"path": "/altyn-processing/api/transfer/submit/"}}}
         if path.endswith("/submit/"):
             return _confirm_form(self.preview_amount)
-        return {"type": "success", "data": {}}
+        return {"type": "redirect", "data": {"url": "/status/x"}}
+
+    async def accounts(self):
+        return [{"currency": "RUB", "balance": "90.00"}]
 
 
 def _setup(**kw):
@@ -58,8 +61,11 @@ def _setup(**kw):
         sent.append((text, buttons))
         return 1
 
+    async def edit(mid, text, buttons=None):
+        sent.append(("edit", text))
+
     m = FakeMiniApp(**kw)
-    return db, m, sent, Transfers(db, m, notify)
+    return db, m, sent, Transfers(db, m, notify, edit)
 
 
 def test_transfer_preview_then_confirm():
@@ -68,10 +74,13 @@ def test_transfer_preview_then_confirm():
     assert t["status"] == "pending" and t["preview"]["recipient_name"] == "Иван И."
     assert [c[1] for c in m.calls] == ["/altyn-processing/api/transfer/start/", "/altyn-processing/api/transfer/submit/"]
     assert m.calls[1][2] == {"phone": "+79123456789", "amount": 10.0, "altyn_wallet": "A-1"}
-    assert "Иван И." in sent[0][0] and sent[0][1] == [("Подтвердить", f"trok:{t['id']}"), ("Отклонить", f"trno:{t['id']}")]
+    assert "Иван И." in sent[0][0] and "Ждёт" in sent[0][0]
+    assert sent[0][1] == [("✅ Подтвердить", f"trok:{t['id']}"), ("❌ Отклонить", f"trno:{t['id']}")]
     asyncio.run(tr.confirm(str(t["id"])))
     assert db.transfer(t["id"])["status"] == "submitted"
     assert m.calls[2][1] == "/altyn-processing/api/transfer/confirm/" and m.calls[2][2]["commission_quote"] == "q"
+    edits = [x[1] for x in sent if x[0] == "edit"]
+    assert "Отправляю" in edits[0] and "Отправлен" in edits[-1] and "90 ₽" in edits[-1]
     asyncio.run(tr.confirm(str(t["id"])))  # a second press does nothing
     assert len(m.calls) == 3
 
@@ -88,4 +97,21 @@ def test_transfer_reject_never_confirms():
 def test_transfer_amount_mismatch_fails():
     db, m, sent, tr = _setup(preview_amount=99.0)
     t = asyncio.run(tr.request("+79123456789", 10))
-    assert t["status"] == "failed" and sent == []
+    assert t["status"] == "failed" and "Не прошёл" in sent[0][0] and sent[0][1] is None
+
+
+def test_transfer_expires():
+    db, m, sent, tr = _setup()
+    t = asyncio.run(tr.request("+79123456789", 10))
+    db.conn.execute("UPDATE transfers SET created_at = created_at - 3600 WHERE id=?", (t["id"],))
+    asyncio.run(tr.confirm(str(t["id"])))
+    assert db.transfer(t["id"])["status"] == "expired"
+    assert not any(c[1].endswith("/confirm/") for c in m.calls)
+
+
+def test_fmt():
+    from app.fmt import err_text, rub
+    from app.miniapp import MiniAppError
+    assert rub("19100.54") == "19 100,54 ₽" and rub(100) == "100 ₽" and rub(-5.5) == "−5,50 ₽"
+    assert err_text(MiniAppError(400, {"detail": "Недостаточно <средств>"})) == "Недостаточно &lt;средств&gt;"
+    assert err_text(MiniAppError(400, {"phone": ["Не найден"]})) == "phone: Не найден"

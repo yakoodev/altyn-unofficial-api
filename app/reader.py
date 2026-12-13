@@ -35,7 +35,7 @@ class Reader:
             session = StringSession(to_telethon(settings.tg_session))
         except Exception:
             self.state = "bad_session"
-            await notify("Altyn API: TG_SESSION не читается. Запусти настройку заново: "
+            await notify("🔴 <b>TG_SESSION не читается.</b> Запусти настройку заново: "
                          "docker compose run --rm altyn-api setup")
             return
         self.client = TelegramClient(session, settings.tg_api_id, settings.tg_api_hash,
@@ -43,7 +43,7 @@ class Reader:
         await self.client.connect()
         if not await self.client.is_user_authorized():
             self.state = "logged_out"
-            await notify("Altyn API: Telegram-сессия разлогинена, нужен перевход.")
+            await notify("🔴 <b>Telegram-сессия разлогинена.</b> Войди заново: <code>docker compose run --rm altyn-api setup</code>")
             return
         self.bot = await self._resolve_bot()
         if self.bot is None:

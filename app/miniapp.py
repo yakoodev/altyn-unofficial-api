@@ -76,15 +76,15 @@ class MiniApp:
 
     async def login(self) -> None:
         if self.state == "need_pin":
-            raise PinProblem(0, "PIN rejected earlier; waiting for a new one")
+            raise PinProblem(0, "ПИН не подошёл, жду новый: /pin 1234")
         pin = self.get_pin()
         if not pin:
             self.state = "need_pin"
-            await notify("Altyn API: ПИН мини-аппа не задан. Пришли его командой /pin 1234.")
-            raise PinProblem(0, "no PIN")
+            await notify("🔑 <b>ПИН мини-аппа не задан.</b> Пришли его: <code>/pin 1234</code>")
+            raise PinProblem(0, "ПИН мини-аппа не задан: /pin 1234")
         # after a failed login wait a bit instead of asking Telegram for a webview on every request
         if self.state == "error" and time.time() - self._login_failed_at < 60:
-            raise MiniAppError(503, "mini-app login failed recently, retry in a minute")
+            raise MiniAppError(503, "вход в мини-апп только что не удался, повтор через минуту")
 
         r = await self.http.post("/auth/from-telegram/", json={"init_data": await self._init_data()})
         body = r.json()
@@ -101,15 +101,15 @@ class MiniApp:
         pin = self.get_pin()
         if not pin:
             self.state = "need_pin"
-            raise PinProblem(0, "no PIN")
+            raise PinProblem(0, "ПИН мини-аппа не задан: /pin 1234")
         auth = {"Authorization": f"Bearer {token}"}
         st = (await self.http.get("/auth/pin-status/", headers=auth)).json()
         if st.get("pin_enabled") and not st.get("pin_verified"):
             if int(st.get("pin_remaining_attempts", 0) or 0) <= 1:
                 self.state = "need_pin"
-                await notify("Altyn API: у ПИНа мини-аппа осталась 1 попытка или меньше. "
+                await notify("🔴 <b>У ПИНа мини-аппа осталась 1 попытка или меньше.</b> "
                              "Автоматический ввод остановлен, проверь ПИН вручную.")
-                raise PinProblem(0, "too few PIN attempts left")
+                raise PinProblem(0, "у ПИНа осталась 1 попытка, автоввод остановлен")
             v = await self.http.post("/auth/verify-pin/", json={"pin_code": pin}, headers=auth)
             if v.status_code >= 500:
                 self.state = "error"
@@ -117,11 +117,11 @@ class MiniApp:
             if v.status_code != 200:
                 self.state = "need_pin"
                 self.db.delete("pin")
-                await notify("Altyn API: ПИН мини-аппа не подошёл (возможно, его сменили). "
+                await notify("🔴 <b>ПИН мини-аппа не подошёл</b> (возможно, его сменили). "
                              "Пришли новый командой /pin 1234. До этого мини-апп не используется.")
                 raise PinProblem(v.status_code, v.json())
             if v.json().get("need_change_pin"):
-                await notify("Altyn API: мини-апп просит сменить ПИН. Смени его в приложении и пришли новый через /pin.")
+                await notify("🔑 <b>Мини-апп просит сменить ПИН.</b> Смени его в приложении и пришли новый: <code>/pin 1234</code>")
         self.token = token
         self.state = "ok"
 
@@ -213,7 +213,7 @@ class MiniApp:
         """PAN/expiry/CVV/holder/billing address from the provider page (needs the PIN)."""
         pin = self.get_pin()
         if not pin:
-            raise PinProblem(0, "no PIN")
+            raise PinProblem(0, "ПИН мини-аппа не задан: /pin 1234")
         r = await self._req("POST", "/lk/cards/verify-pin/", json={"card_id": int(card_id), "pin_code": pin})
         url = r.get("iframe_url")
         if not url:
@@ -232,6 +232,6 @@ class MiniApp:
         sec = await self.card_requisites(card["id"])
         old = self.db.get(f"card:{card['last_4_digits']}")
         if old and unseal(old).get("pan") != sec["pan"]:
-            await notify(f"Altyn API: реквизиты карты ··{card['last_4_digits']} изменились (перевыпуск?).")
+            await notify(f"💳 <b>Реквизиты карты ··{card['last_4_digits']} изменились</b> (перевыпуск?). Новые уже сохранены.")
         self.db.set(f"card:{card['last_4_digits']}", seal(sec))
         return {"card_id": card["id"], "last4": card["last_4_digits"], **sec}

@@ -9,12 +9,14 @@ A pending transfer expires after CONFIRM_TTL seconds (the preview token expires 
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
 import time
 from decimal import Decimal, InvalidOperation
 
+from .fmt import err_text, esc, now, rub, when
 from .miniapp import MiniApp
 
 log = logging.getLogger("altyn.transfers")
@@ -75,11 +77,51 @@ def public(t: dict) -> dict:
     return out
 
 
-class Transfers:
-    def __init__(self, db, miniapp: MiniApp, notify):
-        self.db, self.miniapp, self.notify = db, miniapp, notify
+STATUS = {
+    "pending": "⏳ <b>Ждёт твоего подтверждения</b>",
+    "confirmed": "🔄 <b>Отправляю…</b>",
+    "submitted": "✅ <b>Отправлен</b>",
+    "rejected": "❌ <b>Отклонён</b>, деньги не ушли",
+    "expired": "⌛ <b>Сгорел</b>: не подтверждён за {ttl} мин, деньги не ушли",
+    "failed": "⚠️ <b>Не прошёл</b>",
+    "needs_step": "❓ <b>Мини-апп просит ещё шаг</b>: проверь историю в приложении",
+}
 
-    async def _preview(self, phone: str, amount: str) -> dict:
+
+class Transfers:
+    def __init__(self, db, miniapp: MiniApp, notify, edit=None):
+        self.db, self.miniapp, self.notify = db, miniapp, notify
+        self.edit = edit or (lambda *a, **k: asyncio.sleep(0))
+
+    # --- the bot message ------------------------------------------------------
+    def _preview(self, tid: int) -> dict:
+        raw = self.db.get(f"trprev:{tid}")
+        return json.loads(raw) if raw else {}
+
+    def render(self, tid: int, note: str = "") -> str:
+        t = self.db.transfer(tid)
+        v = self._preview(tid)
+        lines = [f"💸 <b>Перевод #{tid}</b> на Алтын · {when(t['created_at'])}"]
+        if v.get("recipient_name"):
+            lines.append(f"Получатель: <b>{esc(v['recipient_name'])}</b>")
+        lines.append(f"Телефон: <code>{esc(v.get('recipient_phone') or t['phone'])}</code>")
+        if v:
+            lines.append(f"Сумма: <b>{rub(t['amount'])}</b> · комиссия {esc(v.get('commission'))} · "
+                         f"итого <b>{esc(v.get('total'))}</b>")
+        else:
+            lines.append(f"Сумма: <b>{rub(t['amount'])}</b>")
+        status = STATUS.get(t["status"], esc(t["status"])).format(ttl=CONFIRM_TTL // 60)
+        lines += ["", f"{status} · {now()}"]
+        if note:
+            lines.append(note)
+        return "\n".join(lines)
+
+    async def _show(self, tid: int, note: str = "") -> None:
+        mid = self.db.get(f"trmsg:{tid}")
+        await self.edit(int(mid) if mid else None, self.render(tid, note))
+
+    # --- flow ---------------------------------------------------------------
+    async def _make_preview(self, phone: str, amount: str) -> dict:
         form = await self.miniapp._req("POST", START, json={})
         body = {"phone": phone, "amount": float(amount)}
         wallet = _props(form).get("altyn_wallet", {}).get("default")
@@ -88,58 +130,76 @@ class Transfers:
         res = await self.miniapp._req("POST", _submit_path(form, SUBMIT), json=body)
         p = _props(res) if isinstance(res, dict) and res.get("type") == "form" else {}
         if "commission_quote" not in p or "token" not in p:
-            raise ValueError(f"mini-app did not return a confirmation form: {str(res)[:300]}")
+            raise ValueError(f"мини-апп не показал экран подтверждения: {str(res)[:300]}")
         if Decimal(str(p.get("amount", {}).get("default"))) != Decimal(amount):
-            raise ValueError("mini-app preview shows a different amount")
+            raise ValueError("мини-апп показал другую сумму")
         return res
 
     async def request(self, phone: str, amount) -> dict:
         phone, amount = normalize_phone(phone), normalize_amount(amount)
         tid = self.db.add_transfer(phone, amount)
         try:
-            form = await self._preview(phone, amount)
+            form = await self._make_preview(phone, amount)
         except Exception as e:
-            self.db.set_transfer(tid, "failed", json.dumps({"error": str(e)}, ensure_ascii=False))
-            log.warning("transfer %s preview failed: %s", tid, e)
+            reason = err_text(e)
+            self.db.set_transfer(tid, "failed", json.dumps({"error": reason}, ensure_ascii=False))
+            log.warning("transfer %s preview failed: %s", tid, reason)
+            await self.notify(self.render(tid, f"Причина: {reason}"))
             return public(self.db.transfer(tid))
+        self.db.set(f"trprev:{tid}", json.dumps(preview_of(form), ensure_ascii=False))
         self.db.set_transfer(tid, "pending", json.dumps(form, ensure_ascii=False))
-        v = preview_of(form)
-        await self.notify(
-            f"Запрос перевода #{tid} на Алтын:\n"
-            f"Получатель: {v['recipient_name']} ({v['recipient_phone']})\n"
-            f"Сумма: {v['amount']}, комиссия: {v['commission']}, итого: {v['total']}\n\n"
-            f"Без подтверждения деньги не уйдут; запрос сгорит через {CONFIRM_TTL // 60} мин.",
-            [("Подтвердить", f"trok:{tid}"), ("Отклонить", f"trno:{tid}")])
+        mid = await self.notify(
+            self.render(tid, f"Без твоей кнопки деньги не уйдут. Запрос сгорит через {CONFIRM_TTL // 60} мин."),
+            [("✅ Подтвердить", f"trok:{tid}"), ("❌ Отклонить", f"trno:{tid}")])
+        if mid:
+            self.db.set(f"trmsg:{tid}", str(mid))
         return public(self.db.transfer(tid))
 
-    async def reject(self, arg: str) -> str:
+    async def reject(self, arg: str, _mid: int = 0) -> None:
         tid = int(arg)
-        if self.db.set_transfer(tid, "rejected", expect="pending"):
-            return f"Перевод #{tid} отклонён."
-        return f"Перевод #{tid} уже не ждёт решения."
+        self.db.set_transfer(tid, "rejected", expect="pending")
+        await self._show(tid)
 
-    async def confirm(self, arg: str) -> str:
+    def _expired(self, t: dict) -> bool:
+        return t["status"] == "pending" and time.time() - t["created_at"] > CONFIRM_TTL
+
+    async def confirm(self, arg: str, _mid: int = 0) -> None:
         tid = int(arg)
         t = self.db.transfer(tid)
         if not t:
-            return f"Перевода #{tid} нет."
-        if t["status"] == "pending" and time.time() - t["created_at"] > CONFIRM_TTL:
+            return
+        if self._expired(t):
             self.db.set_transfer(tid, "expired", expect="pending")
-            return f"Перевод #{tid} просрочен, не отправлен."
+            await self._show(tid)
+            return
         if not self.db.set_transfer(tid, "confirmed", expect="pending"):
-            return f"Перевод #{tid} уже не ждёт решения ({t['status']})."
+            await self._show(tid)  # already decided: just show the current state
+            return
+        await self._show(tid)
         form = json.loads(t["result"])
         body = {k: v.get("default") for k, v in _props(form).items()}
         try:
             res = await self.miniapp._req("POST", _submit_path(form, CONFIRM), json=body)
         except Exception as e:
-            self.db.set_transfer(tid, "failed", json.dumps({"error": str(e)}, ensure_ascii=False))
-            log.warning("transfer %s failed: %s", tid, e)
-            return f"Перевод #{tid} не прошёл: {e}"
+            reason = err_text(e)
+            self.db.set_transfer(tid, "failed", json.dumps({"error": reason}, ensure_ascii=False))
+            log.warning("transfer %s failed: %s", tid, reason)
+            await self._show(tid, f"Причина: {reason}")
+            return
         nxt = isinstance(res, dict) and res.get("type") == "form"
         self.db.set_transfer(tid, "needs_step" if nxt else "submitted", json.dumps(res, ensure_ascii=False))
-        if nxt:
-            title = res.get("data", {}).get("json_schema", {}).get("title", "")
-            return f"Перевод #{tid}: мини-апп просит ещё шаг «{title}». Деньги, скорее всего, не ушли — проверь историю."
-        v = preview_of(form)
-        return f"Перевод #{tid} отправлен: {v['total']} → {v['recipient_name']}."
+        note = ""
+        if not nxt:
+            try:
+                acc = (await self.miniapp.accounts())[0]
+                note = f"Баланс теперь: <b>{rub(acc['balance'])}</b>"
+            except Exception:
+                pass
+        await self._show(tid, note)
+
+    async def expire_loop(self) -> None:
+        while True:
+            await asyncio.sleep(30)
+            for t in self.db.transfers(50, status="pending"):
+                if self._expired(t) and self.db.set_transfer(t["id"], "expired", expect="pending"):
+                    await self._show(t["id"])

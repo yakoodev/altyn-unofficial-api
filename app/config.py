@@ -43,6 +43,7 @@ class Settings(BaseSettings):
     data_dir: Path = DATA_DIR
     code_ttl_seconds: int = 300
     poll_seconds: int = 60
+    timezone: str = "Europe/Moscow"  # for times in bot messages
 
     @property
     def keys(self) -> dict[str, set[str]]:

@@ -51,6 +51,9 @@ class DB:
     def set(self, k: str, v: str) -> None:
         self.conn.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, v))
 
+    def keys(self, prefix: str) -> list[str]:
+        return [r["k"] for r in self.conn.execute("SELECT k FROM kv WHERE k LIKE ? ORDER BY k", (prefix + "%",))]
+
     def delete(self, k: str) -> None:
         self.conn.execute("DELETE FROM kv WHERE k=?", (k,))
 
@@ -75,6 +78,15 @@ class DB:
             "INSERT INTO transfers(created_at, phone, amount, status, updated_at) VALUES(?,?,?,?,?)",
             (now, phone, amount, "pending", now))
         return int(cur.lastrowid)
+
+    def transfers(self, limit: int = 10, status: str | None = None) -> list[dict]:
+        sql, args = "SELECT * FROM transfers", []
+        if status:
+            sql += " WHERE status=?"
+            args.append(status)
+        sql += " ORDER BY id DESC LIMIT ?"
+        args.append(limit)
+        return [dict(r) for r in self.conn.execute(sql, args).fetchall()]
 
     def transfer(self, tid: int) -> dict | None:
         row = self.conn.execute("SELECT * FROM transfers WHERE id=?", (tid,)).fetchone()

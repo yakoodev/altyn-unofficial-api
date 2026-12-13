@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
 import logging
 import re
 import time
 from contextlib import asynccontextmanager
+from decimal import Decimal
 
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.responses import Response
@@ -20,7 +22,9 @@ from .auth import require, require_key
 from .config import settings
 from .db import DB
 from .miniapp import MiniApp, MiniAppError, PinProblem
+from .fmt import err_text, esc, now, rub, when
 from .notify import attach_db, bot_loop, notify
+from .notify import edit as edit_msg
 from .reader import Reader
 from .secretbox import seal, unseal
 from .transfers import Transfers, public as transfer_public
@@ -33,49 +37,154 @@ db = DB(settings.db_path)
 attach_db(db)
 reader = Reader(db)
 miniapp = MiniApp(db, reader)
-transfers = Transfers(db, miniapp, notify)
-updater = Updater(db, notify)
+transfers = Transfers(db, miniapp, notify, edit_msg)
+updater = Updater(db, notify, edit_msg)
 
 
 # --- owner bot commands ----------------------------------------------------
-async def cmd_pin(arg: str) -> str:
+STATE = {"connected": "🟢 подключён", "ok": "🟢 вход выполнен", "idle": "⚪ ещё не входил",
+         "need_pin": "🔴 нужен ПИН (/pin)", "error": "🟠 ошибка входа", "logged_out": "🔴 сессия разлогинена",
+         "bad_session": "🔴 сессия не читается", "bot_not_found": "🟠 бот Altyn не найден", "starting": "⚪ запуск"}
+MENU = [[("💰 Баланс", "cmd:/balance"), ("📜 Операции", "cmd:/ops")],
+        [("➕ Пополнить", "cmd:/topup"), ("💸 Переводы", "cmd:/transfers")],
+        [("🔄 Обновления", "cmd:/update"), ("ℹ️ Статус", "cmd:/status")]]
+TOPUP = [[("USDT TRC20", "top:usdt:trc20"), ("USDT TON", "top:usdt:ton"), ("USDT BSC", "top:usdt:bsc")],
+         [("USDT Polygon", "top:usdt:polygon"), ("USDT Arbitrum", "top:usdt:arbitrum"), ("USDT ERC20", "top:usdt:erc20")],
+         [("USDC Polygon", "top:usdc:polygon"), ("USDC BSC", "top:usdc:bsc"), ("USDC Arbitrum", "top:usdc:arbitrum")]]
+
+
+async def cmd_help(_arg: str):
+    return ("🤖 <b>Бот Altyn API</b>\n\n"
+            "Сюда приходят: выданные коды 3DS и реквизиты, запросы переводов (с кнопкой подтверждения), "
+            "новые версии сервиса, проблемы с сессией и ПИНом.\n\n"
+            "/status — состояние · /balance — баланс · /ops — операции\n"
+            "/topup — адреса пополнения · /transfers — переводы · /card — обновить реквизиты\n"
+            "<code>/pin 1234</code> — ПИН мини-аппа · <code>/phone +65…</code> — телефон для покупок\n"
+            "/update — проверить обновления", MENU)
+
+
+async def cmd_pin(arg: str):
     try:
         miniapp.set_pin(arg)
     except ValueError:
-        return "ПИН: 4–8 цифр, например /pin 1234"
+        return "⚠️ ПИН — 4–8 цифр: <code>/pin 1234</code>"
     miniapp.token = None
     try:
         await miniapp.login()
-        return "ПИН сохранён, вход в мини-апп работает."
+        return "✅ <b>ПИН сохранён</b>, вход в мини-апп работает. Сообщение с ПИНом я удалил."
     except PinProblem:
-        return ""  # login() already told the owner what is wrong
+        return None  # login() already told the owner what is wrong
     except Exception as e:
-        return f"ПИН сохранён, но вход не удался: {e}"
+        return f"⚠️ ПИН сохранён, но вход не удался: {err_text(e)}"
 
 
-async def cmd_phone(arg: str) -> str:
+async def cmd_phone(arg: str):
     phone = re.sub(r"[^\d+]", "", arg)
     if not re.fullmatch(r"\+\d{7,15}", phone):
-        return "Телефон в формате +65..., например /phone +6512345678"
+        return "⚠️ Телефон с кодом страны: <code>/phone +6512345678</code>"
     db.set("purchase_phone", seal(phone))
-    return f"Телефон для покупок сохранён (…{phone[-4:]})."
+    return f"✅ <b>Телефон для покупок сохранён</b> (…{phone[-4:]}). Сообщение с ним я удалил."
 
 
-async def cmd_status(_arg: str) -> str:
-    return (f"Версия: {current_version()}\nTelegram: {reader.state}\nМини-апп: {miniapp.state}\n"
-            f"Бот Altyn: {db.get('bot_username')}\nПИН задан: {'да' if db.get('pin') else 'нет'}")
+async def cmd_status(_arg: str):
+    phone = db.get("purchase_phone")
+    cards = [k.split(":", 1)[1] for k in db.keys("card:")]
+    lines = [
+        f"ℹ️ <b>Altyn API {esc(current_version())}</b>",
+        f"Telegram: {STATE.get(reader.state, esc(reader.state))}",
+        f"Мини-апп: {STATE.get(miniapp.state, esc(miniapp.state))}",
+        f"Бот Altyn: @{esc(db.get('bot_username') or '—')}",
+        f"ПИН: {'задан' if db.get('pin') else '❗ не задан (/pin)'}",
+        f"Реквизиты карт: {', '.join('··' + c for c in cards) if cards else 'не сохранены (/card)'}",
+        f"Телефон для покупок: {'…' + unseal(phone)[-4:] if phone else 'не задан (/phone)'}",
+    ]
+    return "\n".join(lines), MENU
 
 
-async def cmd_update(_arg: str) -> str | None:
+async def cmd_balance(_arg: str):
+    try:
+        accs = await miniapp.accounts()
+        lines = [f"💰 <b>{rub(a['balance'])}</b>" + (f" · {esc(a['currency'])}" if a["currency"] != "RUB" else "")
+                 for a in accs]
+        src = "мини-апп"
+    except Exception as e:
+        bal = db.get("balance_kop")
+        if not bal:
+            return f"⚠️ Баланс недоступен: {err_text(e)}"
+        lines, src = [f"💰 <b>{rub(int(bal) / 100)}</b>"], f"сообщения бота Altyn (мини-апп: {err_text(e)})"
+    return "\n".join(lines) + f"\n<i>{src}, {now()}</i>", [[("📜 Операции", "cmd:/ops")]]
+
+
+def _op_line(o: dict) -> str:
+    amt = Decimal(str(o.get("amount") or 0))
+    out = o.get("type") in ("withdraw", "transfer_out", "payment", "purchase")
+    sign = "−" if out else "+"
+    icon = {"deposit": "⬇️", "transfer_in": "⬇️", "transfer_out": "💸", "withdraw": "💳"}.get(o.get("type"), "•")
+    orig = ""
+    if o.get("original_currency") and o.get("original_currency") != o.get("currency"):
+        orig = f" ({esc(o.get('original_amount'))} {esc(o['original_currency'])})"
+    status = "" if o.get("status") in (2, "2", None) else " ⏳"
+    return f"{icon} <b>{sign}{rub(amt)}</b>{orig} · {esc(o.get('label') or '')} · {when(o.get('created_at'))}{status}"
+
+
+async def cmd_ops(_arg: str):
+    try:
+        page = await miniapp.transactions(None)
+        ops = page.get("results", [])[:8]
+        return "📜 <b>Последние операции</b>\n" + "\n".join(_op_line(o) for o in ops)
+    except Exception as e:
+        ops = db.operations(8, None)
+        if not ops:
+            return f"⚠️ Операции недоступны: {err_text(e)}"
+        lines = [f"{'⬇️' if o['kind'] == 'deposit' else '💳'} <b>{'+' if o['kind'] == 'deposit' else '−'}"
+                 f"{rub(o['amount_kop'] / 100)}</b> · {esc(o['merchant'] or '')} · {when(o['at'])}" for o in ops]
+        return "📜 <b>Последние операции</b> (из сообщений бота Altyn)\n" + "\n".join(lines)
+
+
+async def cmd_topup(_arg: str):
+    return "➕ <b>Пополнение криптой</b>\nВыбери монету и сеть: покажу адрес и курс.", TOPUP
+
+
+async def cb_topup(arg: str, mid: int):
+    coin, _, net = arg.partition(":")
+    await edit_msg(mid, f"➕ <b>{esc(coin.upper())} {esc(net.upper())}</b>\n⏳ Получаю адрес…", TOPUP)
+    try:
+        d = await miniapp.deposit_crypto(coin, net)
+        text = (f"➕ <b>{esc(coin.upper())} · {esc(net.upper())}</b>\n"
+                f"Адрес: <code>{esc(d['address'])}</code>\n"
+                f"Курс: <b>{esc(d['rate_rub'])}</b> за 1 {esc(coin.upper())} · {now()}\n"
+                f"<i>Отправляй только {esc(coin.upper())} в сети {esc(net.upper())}, иначе деньги потеряются.</i>")
+    except Exception as e:
+        text = f"➕ <b>{esc(coin.upper())} {esc(net.upper())}</b>\n⚠️ Не получилось: {err_text(e)}"
+    await edit_msg(mid, text, TOPUP)
+
+
+async def cmd_transfers(_arg: str):
+    ts = db.transfers(8)
+    if not ts:
+        return "💸 Переводов через API ещё не было."
+    icon = {"pending": "⏳", "confirmed": "🔄", "submitted": "✅", "rejected": "❌", "expired": "⌛",
+            "failed": "⚠️", "needs_step": "❓"}
+    lines = []
+    for t in ts:
+        name = json.loads(db.get(f"trprev:{t['id']}") or "{}").get("recipient_name") or t["phone"]
+        lines.append(f"{icon.get(t['status'], '•')} #{t['id']} · <b>{rub(t['amount'])}</b> → {esc(name)} · "
+                     f"{when(t['created_at'])}")
+    return "💸 <b>Последние переводы</b>\n" + "\n".join(lines)
+
+
+async def cmd_update(_arg: str):
     return await updater.check(manual=True)
 
 
-async def cmd_card(_arg: str) -> str:
+async def cmd_card(_arg: str):
     try:
         c = await miniapp.refresh_card_secret()
-        return f"Реквизиты карты ··{c['last4']} обновлены."
+        return (f"💳 <b>Реквизиты карты ··{esc(c['last4'])} обновлены</b>\n"
+                f"Срок: {esc(c['expiry'])} · держатель: {esc(c['holder'])}\n"
+                f"Адрес: {esc(c['address'].get('city'))}, {esc(c['address'].get('country'))}")
     except Exception as e:
-        return f"Не удалось прочитать реквизиты: {e}"
+        return f"⚠️ Реквизиты не прочитались: {err_text(e)}"
 
 
 @asynccontextmanager
@@ -83,12 +192,14 @@ async def lifespan(_app: FastAPI):
     tasks = [
         asyncio.create_task(reader.start()),
         asyncio.create_task(bot_loop(
-            commands={"/start": cmd_status, "/status": cmd_status, "/pin": cmd_pin,
+            commands={"/start": cmd_help, "/help": cmd_help, "/status": cmd_status, "/balance": cmd_balance,
+                      "/ops": cmd_ops, "/topup": cmd_topup, "/transfers": cmd_transfers, "/pin": cmd_pin,
                       "/phone": cmd_phone, "/card": cmd_card, "/update": cmd_update},
-            callbacks={"upd": updater.approve, "skip": updater.skip,
+            callbacks={"upd": updater.approve, "skip": updater.skip, "top": cb_topup,
                        "trok": transfers.confirm, "trno": transfers.reject},
             on_claim=updater.check)),
         asyncio.create_task(updater.loop()),
+        asyncio.create_task(transfers.expire_loop()),
     ]
     yield
     for t in tasks:
@@ -166,7 +277,7 @@ async def code(since: int = 0, wait: int = Query(0, ge=0, le=120)):
     while True:
         got = db.take_code(since, settings.code_ttl_seconds)
         if got:
-            await notify(f"Altyn API: выдан код 3DS (получен {time.strftime('%H:%M:%S', time.localtime(got['at']))}).")
+            await notify(f"🔐 <b>Выдан код 3DS</b> по API · пришёл в {when(got['at'], '%H:%M:%S')}")
             return {"code": got["code"], "at": got["at"]}
         left = deadline - time.monotonic()
         if left <= 0:
@@ -286,7 +397,7 @@ async def v2_card_secret(last4: str, refresh: bool = False):
     stored = db.get(f"card:{last4}")
     sec = (await miniapp.refresh_card_secret(last4)) if refresh or not stored else unseal(stored)
     phone = db.get("purchase_phone")
-    await notify(f"Altyn API: выданы реквизиты карты ··{last4}.")
+    await notify(f"💳 <b>Выданы реквизиты карты ··{esc(last4)}</b> по API · {now()}")
     return {
         "pan": sec["pan"], "expiry": sec["expiry"], "cvv": sec["cvv"], "holder": sec["holder"],
         "address": sec["address"], "phone": unseal(phone) if phone else None,

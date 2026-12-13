@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import re
@@ -16,6 +17,7 @@ import subprocess
 from pathlib import Path
 
 from .config import settings
+from .fmt import esc, now
 
 log = logging.getLogger("altyn.update")
 
@@ -85,18 +87,23 @@ def install(tag: str) -> None:
 
 
 class Updater:
-    def __init__(self, db, notify):
+    def __init__(self, db, notify, edit=None):
         self.db, self.notify = db, notify
+        self.edit = edit or (lambda *a, **k: asyncio.sleep(0))
 
-    async def check(self, manual: bool = False) -> str | None:
+    def _text(self, cur: str, tag: str, diff: str, status: str) -> str:
+        return (f"🆕 <b>Altyn API {esc(tag)}</b> (сейчас {esc(cur)})\n\n"
+                f"<blockquote expandable>{esc(diff)}</blockquote>\n\n{status}")
+
+    async def check(self, manual: bool = False):
         cur = current_version()
         try:
             tag = await asyncio.to_thread(latest_tag)
         except Exception as e:
             log.warning("update check failed: %s", e)
-            return f"Проверка обновлений не удалась: {e}" if manual else None
+            return f"⚠️ Проверка обновлений не удалась: <code>{esc(str(e)[-300:])}</code>" if manual else None
         if not tag or (_ver(cur) and _ver(tag) <= _ver(cur)):  # type: ignore[operator]
-            return f"Обновлений нет, стоит {cur}." if manual else None
+            return f"✅ Обновлений нет, стоит <b>{esc(cur)}</b>." if manual else None
         if not manual and self.db.get("update_offered") == tag:
             return None
         if not manual and self.db.get("update_skipped") == tag:
@@ -105,27 +112,55 @@ class Updater:
             diff = await asyncio.to_thread(changes, cur, tag)
         except Exception as e:
             diff = f"(список изменений не получен: {e})"
-        sent = await self.notify(f"Вышла новая версия Altyn API: {tag} (сейчас {cur}).\n\n{diff}\n\n"
-                                 "Код поменяется только после твоего нажатия.",
-                                 [("Обновить", f"upd:{tag}"), ("Пропустить", f"skip:{tag}")])
-        if sent:  # not delivered (no owner chat yet) -> offer again on the next check
+        self.db.set("update_diff", json.dumps({"tag": tag, "cur": cur, "diff": diff}, ensure_ascii=False))
+        mid = await self.notify(self._text(cur, tag, diff, "Код поменяется только после твоего нажатия."),
+                                [("⬇️ Обновить", f"upd:{tag}"), ("⏭ Пропустить", f"skip:{tag}")])
+        if mid:  # not delivered (no owner chat yet) -> offer again on the next check
             self.db.set("update_offered", tag)
+            self.db.set("update_msg", f"{tag}:{mid}")
         return None
 
+    def _offer(self, tag: str) -> tuple[str, str, str]:
+        d = json.loads(self.db.get("update_diff") or "{}")
+        return d.get("cur", current_version()), tag, d.get("diff", "") if d.get("tag") == tag else ""
+
     async def loop(self) -> None:
+        await self._report_restart()
         await asyncio.sleep(30)
         while True:
             await self.check()
             await asyncio.sleep(settings.update_check_hours * 3600)
 
-    async def approve(self, tag: str) -> str:
+    async def _report_restart(self) -> None:
+        """After an approved update restarted us, finish that update's message."""
+        raw = self.db.get("update_installing")
+        if not raw:
+            return
+        self.db.delete("update_installing")
+        tag, _, mid = raw.partition(":")
+        cur, _, diff = self._offer(tag)
+        ok = current_version() == tag
+        status = (f"✅ <b>Обновлено до {esc(tag)}</b>, сервис работает · {now()}" if ok else
+                  f"⚠️ После перезапуска работает <b>{esc(current_version())}</b>, а не {esc(tag)}. "
+                  f"Откат: <code>docker compose run --rm altyn-api rollback</code>")
+        await self.edit(int(mid) if mid else None, self._text(cur, tag, diff, status))
+
+    async def approve(self, tag: str, mid: int = 0) -> None:
+        cur, _, diff = self._offer(tag)
+        await self.edit(mid, self._text(cur, tag, diff, f"⬇️ <b>Ставлю {esc(tag)}…</b> · {now()}"))
         try:
             await asyncio.to_thread(install, tag)
         except Exception as e:
-            return f"Обновление до {tag} не удалось: {e}. Работаю на старой версии."
+            await self.edit(mid, self._text(cur, tag, diff,
+                            f"⚠️ <b>Не удалось:</b> <code>{esc(str(e)[-300:])}</code>\nРаботаю на {esc(cur)}."),
+                            [("🔁 Ещё раз", f"upd:{tag}"), ("⏭ Пропустить", f"skip:{tag}")])
+            return
+        self.db.set("update_installing", f"{tag}:{mid}")
+        await self.edit(mid, self._text(cur, tag, diff, f"🔄 <b>Перезапускаюсь на {esc(tag)}…</b> · {now()}"))
         asyncio.get_running_loop().call_later(2, os._exit, 0)  # restart policy brings us back
-        return f"Ставлю {tag}, перезапускаюсь. Через минуту проверь /status."
 
-    async def skip(self, tag: str) -> str:
+    async def skip(self, tag: str, mid: int = 0) -> None:
         self.db.set("update_skipped", tag)
-        return f"{tag} пропущен. Следующую версию предложу, когда выйдет. /update — проверить вручную."
+        cur, _, diff = self._offer(tag)
+        await self.edit(mid, self._text(cur, tag, diff,
+                        f"⏭ <b>Пропущено.</b> Следующую версию предложу сам, /update — проверить сейчас."))
