@@ -1,0 +1,250 @@
+"""HTTP API.
+
+Compatible with the old altyn API: /health, /balance, /operations, /code (bot messages).
+Mini-app data under /v2/... (see README).
+"""
+from __future__ import annotations
+
+import asyncio
+import functools
+import logging
+import re
+import time
+from contextlib import asynccontextmanager
+
+from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi.responses import Response
+
+from .auth import require, require_key
+from .config import settings
+from .db import DB
+from .miniapp import MiniApp, MiniAppError, PinProblem
+from .notify import command_loop, notify
+from .reader import Reader
+from .secretbox import seal, unseal
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+db = DB(settings.db_path)
+reader = Reader(db)
+miniapp = MiniApp(db, reader)
+
+
+# --- owner bot commands ----------------------------------------------------
+async def cmd_pin(arg: str) -> str:
+    try:
+        miniapp.set_pin(arg)
+    except ValueError:
+        return "ПИН: 4–8 цифр, например /pin 1234"
+    miniapp.token = None
+    try:
+        await miniapp.login()
+        return "ПИН сохранён, вход в мини-апп работает."
+    except PinProblem:
+        return ""  # login() already told the owner what is wrong
+    except Exception as e:
+        return f"ПИН сохранён, но вход не удался: {e}"
+
+
+async def cmd_phone(arg: str) -> str:
+    phone = re.sub(r"[^\d+]", "", arg)
+    if not re.fullmatch(r"\+\d{7,15}", phone):
+        return "Телефон в формате +65..., например /phone +6512345678"
+    db.set("purchase_phone", seal(phone))
+    return f"Телефон для покупок сохранён (…{phone[-4:]})."
+
+
+async def cmd_status(_arg: str) -> str:
+    return f"Telegram: {reader.state}; мини-апп: {miniapp.state}; бот Altyn: {db.get('bot_username')}"
+
+
+async def cmd_card(_arg: str) -> str:
+    try:
+        c = await miniapp.refresh_card_secret()
+        return f"Реквизиты карты ··{c['last4']} обновлены."
+    except Exception as e:
+        return f"Не удалось прочитать реквизиты: {e}"
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    tasks = [
+        asyncio.create_task(reader.start()),
+        asyncio.create_task(command_loop({"/pin": cmd_pin, "/phone": cmd_phone,
+                                          "/status": cmd_status, "/card": cmd_card})),
+    ]
+    yield
+    for t in tasks:
+        t.cancel()
+    await reader.client.disconnect()
+
+
+app = FastAPI(title="Altyn unofficial API", lifespan=lifespan)
+
+
+def _rub(kop: int | None) -> float | None:
+    return None if kop is None else kop / 100
+
+
+def _op_out(o: dict) -> dict:
+    return {
+        "id": o["msg_id"],
+        "at": o["at"],
+        "kind": o["kind"],
+        "amount": _rub(o["amount_kop"]),
+        "currency": "RUB",
+        "orig_amount": o["orig_amount"],
+        "orig_currency": o["orig_currency"],
+        "counterparty": o["merchant"],
+        "card_last4": o["last4"],
+        "balance_after": _rub(o["balance_after"]),
+        "text": o["raw_text"],
+    }
+
+
+def _mini(fn):
+    """Map mini-app failures to HTTP errors (functools.wraps keeps the signature for FastAPI)."""
+    @functools.wraps(fn)
+    async def wrapper(*a, **kw):
+        try:
+            return await fn(*a, **kw)
+        except PinProblem as e:
+            raise HTTPException(503, f"mini-app locked: {e.detail}")
+        except MiniAppError as e:
+            raise HTTPException(502, {"miniapp_status": e.status, "detail": e.detail})
+    return wrapper
+
+
+# --- v1: compatible with the old API (bot messages) -----------------------
+@app.get("/health")
+async def health():
+    return {"ok": reader.state == "connected", "telegram": reader.state,
+            "miniapp": miniapp.state, "bot": db.get("bot_username")}
+
+
+@app.get("/balance", dependencies=[Depends(require_key)])
+async def balance():
+    bal = db.get("balance_kop")
+    last = db.operations(1, None)
+    return {
+        "balance": _rub(int(bal)) if bal else None,
+        "currency": "RUB",
+        "last_operation": _op_out(last[0]) if last else None,
+        "updated_at": int(db.get("updated_at", "0") or 0) or None,
+    }
+
+
+@app.get("/operations", dependencies=[Depends(require_key)])
+async def operations(limit: int = Query(50, ge=1, le=500), since: int | None = None):
+    return {"operations": [_op_out(o) for o in db.operations(limit, since)]}
+
+
+@app.get("/code", dependencies=[Depends(require_key)])
+async def code(since: int = 0, wait: int = Query(0, ge=0, le=120)):
+    """3DS code: lives code_ttl_seconds and is handed out once; the owner is told about each issue."""
+    deadline = time.monotonic() + wait
+    while True:
+        got = db.take_code(since, settings.code_ttl_seconds)
+        if got:
+            await notify(f"Altyn API: выдан код 3DS (получен {time.strftime('%H:%M:%S', time.localtime(got['at']))}).")
+            return {"code": got["code"], "at": got["at"]}
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return {"code": None}
+        reader.new_code.clear()
+        try:
+            await asyncio.wait_for(reader.new_code.wait(), timeout=left)
+        except asyncio.TimeoutError:
+            pass
+
+
+# --- v2: mini-app ------------------------------------------------------------
+@app.get("/v2/balance", dependencies=[Depends(require_key)])
+@_mini
+async def v2_balance():
+    return {"accounts": [{"currency": a["currency"], "balance": float(a["balance"])} for a in await miniapp.accounts()]}
+
+
+@app.get("/v2/operations", dependencies=[Depends(require_key)])
+@_mini
+async def v2_operations(cursor: str | None = None, type: str | None = None, method_key: str | None = None):
+    """Mini-app history, 20 per page; pass `next_cursor` back as `cursor`."""
+    page = await miniapp.transactions(cursor, type=type, method_key=method_key)
+    nxt = page.get("next")
+    nxt_cursor = re.search(r"cursor=([^&]+)", nxt).group(1) if nxt and "cursor=" in nxt else None
+    return {"operations": page.get("results", []), "next_cursor": nxt_cursor}
+
+
+@app.get("/v2/operations/{token}", dependencies=[Depends(require_key)])
+@_mini
+async def v2_operation(token: str):
+    return await miniapp.transaction(token)
+
+
+@app.get("/v2/operations/{token}/receipt", dependencies=[Depends(require_key)])
+@_mini
+async def v2_receipt(token: str):
+    r = await miniapp.receipt(token)
+    return Response(r.content, media_type=r.headers.get("content-type", "application/pdf"))
+
+
+@app.get("/v2/limits/{kind}", dependencies=[Depends(require_key)])
+@_mini
+async def v2_limits(kind: str):
+    if kind not in ("deposit", "withdraw", "payment"):
+        raise HTTPException(400, "kind: deposit | withdraw | payment")
+    return await miniapp.limits(kind)
+
+
+@app.get("/v2/topup/methods", dependencies=[Depends(require_key)])
+@_mini
+async def v2_topup_methods():
+    return [{"id": m["id"], "name": m["name"], "code_name": m["code_name"]} for m in await miniapp.methods("deposit")]
+
+
+@app.get("/v2/topup/{coin}", dependencies=[Depends(require_key)])
+@_mini
+async def v2_topup_crypto(coin: str, network: str | None = None):
+    """Deposit address and RUB rate. Without `network` returns all networks."""
+    if network:
+        try:
+            return await miniapp.deposit_crypto(coin, network)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+    try:
+        first = await miniapp.deposit_crypto(coin)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    out = [first]
+    for net in first["networks"]:  # the form itself lists the coin's networks
+        if net == first["network"]:
+            continue
+        try:
+            out.append(await miniapp.deposit_crypto(coin, net))
+        except (MiniAppError, ValueError):
+            pass  # network not reachable this way
+    return {"coin": coin.upper(), "rate_rub": first["rate_rub"],
+            "networks": [{"network": x["network"], "address": x["address"]} for x in out]}
+
+
+@app.get("/v2/cards", dependencies=[Depends(require_key)])
+@_mini
+async def v2_cards():
+    keep = ("id", "last_4_digits", "holder_name", "effective_status", "card_type", "payment_system",
+            "display_rate", "display_commission_percent", "display_processing_limits",
+            "apple_pay_available", "google_pay_available")
+    return [{k: c.get(k) for k in keep} for c in await miniapp.cards()]
+
+
+@app.get("/v2/card/{last4}/secret", dependencies=[Depends(require("card"))])
+@_mini
+async def v2_card_secret(last4: str, refresh: bool = False):
+    """Card requisites in storeforge's CardSecret format. Scope "card" only."""
+    stored = db.get(f"card:{last4}")
+    sec = (await miniapp.refresh_card_secret(last4)) if refresh or not stored else unseal(stored)
+    phone = db.get("purchase_phone")
+    await notify(f"Altyn API: выданы реквизиты карты ··{last4}.")
+    return {
+        "pan": sec["pan"], "expiry": sec["expiry"], "cvv": sec["cvv"], "holder": sec["holder"],
+        "address": sec["address"], "phone": unseal(phone) if phone else None,
+    }

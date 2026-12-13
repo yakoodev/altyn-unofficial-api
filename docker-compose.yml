@@ -1,0 +1,17 @@
+services:
+  altyn-api:
+    build: .
+    image: altyn-unofficial-api
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - altyn-data:/data
+    ports:
+      - "127.0.0.1:8080:8080"   # put a reverse proxy with TLS in front
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  altyn-data:

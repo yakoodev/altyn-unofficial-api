@@ -1,0 +1,5 @@
+.secrets/
+*.session
+__pycache__/
+.env
+.claude/
