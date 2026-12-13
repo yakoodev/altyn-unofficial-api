@@ -36,6 +36,8 @@ class Reader:
         self.last_error = ""
         self.last_ok = time.time()
         self.alerted = False
+        self.started_at = int(time.time())
+        self.format_alert_at = 0.0
         self.new_code = asyncio.Event()
 
     async def start(self) -> None:
@@ -143,6 +145,16 @@ class Reader:
         for m in reversed(msgs):
             await self._apply(m)
 
+    async def _unknown_format(self, text: str, why: str = "сервис его не разобрал") -> None:
+        """Tell the owner the bot wrote something new, at most once in 10 minutes."""
+        log.warning("unparsed Altyn bot message (%s chars): %s", len(text), why)
+        if time.time() - self.format_alert_at < 600:
+            return
+        self.format_alert_at = time.time()
+        await notify(f"🟠 <b>Новый формат сообщения от бота Altyn</b>: {why}.\n"
+                     f"Если это был код 3DS или операция, их могли не поймать. Перешли текст разработчику.\n"
+                     f"<tg-spoiler>{esc(text[:600])}</tg-spoiler>")
+
     async def _on_message(self, event) -> None:
         await self._apply(event.message)
 
@@ -150,10 +162,15 @@ class Reader:
         text = m.message or ""
         at = int(m.date.timestamp())
         ev = parse_altyn_message(text)
+        fresh = at >= self.started_at - 60  # not history read on the first start
+        if ev is None and text.strip() and fresh:
+            await self._unknown_format(text)
         if ev is not None:
             if ev.kind == "code":
                 self.db.add_code(m.id, at, ev.code)
                 self.new_code.set()
+                if ev.extra.get("loose") and fresh:
+                    await self._unknown_format(text, "код пойман запасным разбором, формулировка у Altyn поменялась")
             else:
                 if ev.balance_kop is not None:
                     self.db.set("balance_kop", str(ev.balance_kop))

@@ -49,3 +49,21 @@ def test_new_signed_withdrawal():
 
 def test_unknown():
     assert parse_altyn_message("Привет! У нас новая акция") is None
+
+
+def test_reworded_code_still_caught():
+    for text, code in [
+        ("Код для оплаты в BOOTH: 731904. Никому его не сообщайте", "731904"),
+        ("3DS-подтверждение покупки 1 200 JPY\n558201", "558201"),
+        ("Your verification code is 4417", "4417"),
+        ("Одноразовый пароль: 90817265", "90817265"),
+    ]:
+        ev = parse_altyn_message(text)
+        assert ev and ev.kind == "code" and ev.code == code and ev.extra.get("loose"), text
+
+
+def test_loose_code_ignores_card_mask_and_operations():
+    assert parse_altyn_message("Подтвердите вход в приложение. Карта ··7951") is None
+    ev = parse_altyn_message("−1 997,61 ₽ (29,55 SGD) · PAYPAL *235391J8BL\nПокупка · Долларовая ··7951 · Доступно 1 591 ₽")
+    assert ev.kind == "debit"
+    assert parse_altyn_message("Ваш код подтверждения 3DS: 482913").extra == {}

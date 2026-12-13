@@ -82,3 +82,16 @@ def test_long_outage_alerts_once_and_recovers(reader, monkeypatch):
     state["fail"] = False
     asyncio.run(reader._sync())
     assert reader.state == "connected" and "восстановлена" in reader.sent[-1]
+
+
+def test_unknown_format_alerts_owner_once(reader):
+    import datetime as dt
+    now = dt.datetime.now(dt.timezone.utc)
+    msg = lambda i, t: type("M", (), {"message": t, "date": now, "id": i})()
+    asyncio.run(reader._apply(msg(1, "Привет! У нас новая акция")))
+    asyncio.run(reader._apply(msg(2, "Ещё одна новость")))
+    assert len(reader.sent) == 1 and "Новый формат" in reader.sent[0]
+    old = type("M", (), {"message": "старое", "date": now - dt.timedelta(days=3), "id": 3})()
+    reader.format_alert_at = 0
+    asyncio.run(reader._apply(old))
+    assert len(reader.sent) == 1  # history read on first start is not reported

@@ -37,6 +37,10 @@ BALANCE_RE = re.compile(r"Доступно:?\s*(\d[\d\s.,]*)\s*₽", re.I)
 DEPOSIT_RE = re.compile(r"Поступление\s+(\d[\d\s.,]*)\s*₽", re.I)
 DEBIT_RE = re.compile(r"Списано\s+(\d[\d\s.,]*)\s*₽", re.I)
 CODE_RE = re.compile(r"код подтверждения(?:\s*3DS)?:\s*(\d{4,8})", re.I)
+# Fallbacks if Altyn rewords the code message. Digits after a card mask (··7951) don't count.
+LOOSE_CODE_RE = re.compile(r"(?:код|code|парол|password|otp)[^\d\n]{0,40}?(?<![·•*\d])(\d{4,8})(?!\d)", re.I)
+CODE_WORD_RE = re.compile(r"3-?D-?S|подтвержд|confirm|verif", re.I)
+BARE_CODE_RE = re.compile(r"(?:^|[:\n—])[ \t]*(\d{4,8})[ \t]*(?=$|[\n.!])", re.M)
 CARD_RE = re.compile(r"Карта\s*[•·*.\s]*?(\d{4})", re.I)
 MERCHANT_RE = re.compile(r"Карта\s*[•·*.\s]*?\d{4}\s*·\s*([^·\n]+?)\s*·\s*(\d[\d\s.,]*?)\s*([A-Z]{3})\b")
 
@@ -131,6 +135,11 @@ def parse_altyn_message(text: str) -> Optional[AltynEvent]:
     signed = _parse_signed(text, balance_kop)
     if signed:
         return signed
+
+    # Reworded code message: not an operation, mentions a code/3DS and has 4-8 digits.
+    loose = LOOSE_CODE_RE.search(text) or (CODE_WORD_RE.search(text) and BARE_CODE_RE.search(text))
+    if loose:
+        return AltynEvent("code", code=loose.group(1), extra={"loose": True})
 
     if balance_kop is not None:
         return AltynEvent("balance", balance_kop=balance_kop)
