@@ -26,46 +26,66 @@ def test_versions():
     assert _ver("latest") is None
 
 
+def _confirm_form(amount=10.0):
+    d = lambda v: {"default": v}  # noqa: E731
+    return {"type": "form", "data": {
+        "json_schema": {"title": "Подтверждение", "properties": {
+            "phone": d("+7 912 345-67-89"), "name": d("Иван И."), "bank": d("Алтын"),
+            "amount_verbose": d(f"{amount:.2f} ₽"), "commission": d("0.00 ₽"), "summary": d(f"{amount:.2f} ₽"),
+            "token": d("t"), "commission_quote": d("q"), "amount": d(amount)}},
+        "submit": {"path": "/altyn-processing/api/transfer/confirm/"}}}
+
+
 class FakeMiniApp:
-    def __init__(self):
-        self.calls = []
+    def __init__(self, preview_amount=10.0):
+        self.calls, self.preview_amount = [], preview_amount
 
     async def _req(self, method, path, **kw):
         self.calls.append((method, path, kw.get("json")))
         if path.endswith("/start/"):
-            return {"type": "form", "data": {"json_schema": {"properties": {"altyn_wallet": {"default": "RUB"}}},
+            return {"type": "form", "data": {"json_schema": {"properties": {"altyn_wallet": {"default": "A-1"}}},
                                              "submit": {"path": "/altyn-processing/api/transfer/submit/"}}}
-        return {"type": "success", "data": {"id": 1}}
+        if path.endswith("/submit/"):
+            return _confirm_form(self.preview_amount)
+        return {"type": "success", "data": {}}
 
 
-def _setup():
+def _setup(**kw):
     db = DB(Path(tempfile.mkdtemp()) / "t.sqlite3")
     sent = []
 
     async def notify(text, buttons=None):
         sent.append((text, buttons))
+        return 1
 
-    m = FakeMiniApp()
+    m = FakeMiniApp(**kw)
     return db, m, sent, Transfers(db, m, notify)
 
 
-def test_transfer_needs_confirmation():
+def test_transfer_preview_then_confirm():
     db, m, sent, tr = _setup()
     t = asyncio.run(tr.request("+79123456789", 10))
-    assert t["status"] == "pending" and m.calls == []          # nothing sent before the button
-    assert sent[0][1] == [("Подтвердить", f"trok:{t['id']}"), ("Отклонить", f"trno:{t['id']}")]
+    assert t["status"] == "pending" and t["preview"]["recipient_name"] == "Иван И."
+    assert [c[1] for c in m.calls] == ["/altyn-processing/api/transfer/start/", "/altyn-processing/api/transfer/submit/"]
+    assert m.calls[1][2] == {"phone": "+79123456789", "amount": 10.0, "altyn_wallet": "A-1"}
+    assert "Иван И." in sent[0][0] and sent[0][1] == [("Подтвердить", f"trok:{t['id']}"), ("Отклонить", f"trno:{t['id']}")]
     asyncio.run(tr.confirm(str(t["id"])))
     assert db.transfer(t["id"])["status"] == "submitted"
-    assert m.calls[1] == ("POST", "/altyn-processing/api/transfer/submit/",
-                          {"phone": "+79123456789", "amount": 10.0, "altyn_wallet": "RUB"})
-    # a second press does nothing
-    asyncio.run(tr.confirm(str(t["id"])))
-    assert len(m.calls) == 2
+    assert m.calls[2][1] == "/altyn-processing/api/transfer/confirm/" and m.calls[2][2]["commission_quote"] == "q"
+    asyncio.run(tr.confirm(str(t["id"])))  # a second press does nothing
+    assert len(m.calls) == 3
 
 
-def test_transfer_reject():
-    db, m, sent, tr = _setup()
+def test_transfer_reject_never_confirms():
+    db, m, sent, tr = _setup(preview_amount=5.0)
     t = asyncio.run(tr.request("+79123456789", "5"))
     asyncio.run(tr.reject(str(t["id"])))
     asyncio.run(tr.confirm(str(t["id"])))
-    assert db.transfer(t["id"])["status"] == "rejected" and m.calls == []
+    assert db.transfer(t["id"])["status"] == "rejected"
+    assert not any(c[1].endswith("/confirm/") for c in m.calls)
+
+
+def test_transfer_amount_mismatch_fails():
+    db, m, sent, tr = _setup(preview_amount=99.0)
+    t = asyncio.run(tr.request("+79123456789", 10))
+    assert t["status"] == "failed" and sent == []

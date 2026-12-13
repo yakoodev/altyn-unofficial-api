@@ -72,10 +72,19 @@ react-jsonschema-form.
 (`mts-processing/api/sbp/deposit/start/`).
 
 ### Перевод на другой кошелёк Алтын
-`POST /altyn-processing/api/transfer/start/` возвращает форму «Перевод в Алтын» с полями
-`phone` (обязательно), `amount` (обязательно) и `altyn_wallet` (откуда). Отправка идёт
-на `POST /altyn-processing/api/transfer/submit/`. Следующие шаги (подтверждение) ещё не
-исследованы: submit не вызывался.
+Проверено реальным переводом 13.12.2026. Три шага:
+1. `POST /altyn-processing/api/transfer/start/ {}` возвращает форму «Перевод в Алтын»: поля
+   `altyn_wallet` (счёт-источник, default `A-…`), `divider`, `phone` (format tel),
+   `amount` (number, maximum = баланс).
+2. `POST /altyn-processing/api/transfer/submit/ {phone, amount, altyn_wallet}` **деньги не
+   двигает**. Ответ: форма «Подтверждение» (`ui:screen: confirm_card`), все поля с
+   `default`: `phone` (форматированный), `name` (имя получателя, например «Иван И.»),
+   `bank`, `amount_verbose`, `commission`, `summary` (итого), скрытые `token`,
+   `commission_quote` (подписанная котировка комиссии) и `amount`. Если номер не в Алтыне,
+   ответ будет другим (пока не видели).
+3. `POST /altyn-processing/api/transfer/confirm/` со всеми `default` из шага 2 **переводит
+   деньги**. Ответ: `{"type": "redirect", "data": {"url": "/status/<uuid>"}}`, а в истории
+   появляется `transfer_out` с `method_key: altyn_wallet`.
 
 ### Вывод
 `/processing/?type=withdraw`: USDT, USDC, СБП по номеру телефона, Т-Банк, карта РФ,

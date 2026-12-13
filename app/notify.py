@@ -97,8 +97,8 @@ async def bot_loop(commands: dict[str, Handler], callbacks: dict[str, Handler], 
                     "allowed_updates": json.dumps(["message", "callback_query"])})
                 for upd in r.json().get("result", []):
                     offset = upd["update_id"] + 1
-                    if "callback_query" in upd:
-                        await _on_callback(upd["callback_query"], callbacks)
+                    if "callback_query" in upd:  # in a task: a slow handler must not stall polling
+                        asyncio.create_task(_on_callback(upd["callback_query"], callbacks))
                         continue
                     msg = upd.get("message") or {}
                     chat = msg.get("chat", {}).get("id")
@@ -150,5 +150,9 @@ async def _on_callback(q: dict, callbacks: dict[str, Handler]) -> None:
     h = callbacks.get(prefix)
     if not h:
         return
-    note = await h(arg)
+    try:
+        note = await h(arg)
+    except Exception as e:
+        log.warning("callback %s failed: %s", prefix, e)
+        note = f"Ошибка: {e}"
     await _drop_buttons(q["message"]["message_id"], note)

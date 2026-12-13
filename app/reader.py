@@ -57,6 +57,7 @@ class Reader:
 
     async def _resolve_bot(self) -> types.InputPeerUser | None:
         if settings.altyn_bot_username:
+            self.db.set("bot_username", settings.altyn_bot_username)
             return await self.client.get_input_entity(settings.altyn_bot_username)
         cached = self.db.get("bot_username")
         if cached:
