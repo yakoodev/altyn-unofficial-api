@@ -98,6 +98,13 @@ async def check_session(cfg: dict[str, str]) -> bool:
         return False
 
 
+def open_db(cfg: dict[str, str]):
+    os.environ.update({k: v for k, v in cfg.items()})
+    from .config import Settings
+    from .db import DB
+    return DB(Settings().db_path)  # type: ignore[call-arg]
+
+
 def bot_setup(cfg: dict[str, str]) -> None:
     print("\n== Бот инстанса (создай у @BotFather, он будет писать тебе о кодах, обновлениях, переводах) ==")
     token = ask("Токен бота", cfg.get("NOTIFY_BOT_TOKEN", ""), secret=True)
@@ -112,7 +119,8 @@ def bot_setup(cfg: dict[str, str]) -> None:
             return
         cfg["NOTIFY_BOT_TOKEN"] = token
         uname = me["result"]["username"]
-        if cfg.get("NOTIFY_CHAT_ID") and not yes(f"Чат уже привязан ({cfg['NOTIFY_CHAT_ID']}). Привязать заново?", False):
+        bound = cfg.get("NOTIFY_CHAT_ID") or open_db(cfg).get("owner_chat_id")
+        if bound and not yes(f"Бот @{uname}: чат уже привязан ({bound}). Привязать заново?", False):
             return
         code = secrets.token_hex(3)
         cfg["BOT_CLAIM_CODE"] = code
@@ -127,6 +135,7 @@ def bot_setup(cfg: dict[str, str]) -> None:
                 m = u.get("message") or {}
                 if (m.get("text") or "").strip() == f"/start {code}":
                     cfg["NOTIFY_CHAT_ID"] = str(m["chat"]["id"])
+                    open_db(cfg).set("owner_chat_id", cfg["NOTIFY_CHAT_ID"])
                     c.post(f"https://api.telegram.org/bot{token}/sendMessage",
                            json={"chat_id": m["chat"]["id"], "text": "Чат привязан. Сервис будет писать сюда."})
                     c.get(f"https://api.telegram.org/bot{token}/getUpdates", params={"offset": offset})
@@ -148,18 +157,16 @@ def keys_setup(cfg: dict[str, str]) -> None:
 
 
 def pin_setup(cfg: dict[str, str]) -> None:
-    if not yes("\nЗадать ПИН мини-аппа сейчас? (можно позже командой /pin в боте)", True):
+    has = bool(open_db(cfg).get("pin"))
+    q = "ПИН мини-аппа уже сохранён. Заменить?" if has else "Задать ПИН мини-аппа сейчас? (можно позже командой /pin в боте)"
+    if not yes("\n" + q, not has):
         return
     pin = getpass.getpass("ПИН мини-аппа Алтын: ").strip()
     if not pin.isdigit():
         print("ПИН — только цифры, пропускаю.")
         return
-    os.environ.update({k: v for k, v in cfg.items()})
-    from .db import DB
     from .secretbox import seal
-    from .config import Settings
-    db = DB(Settings().db_path)  # type: ignore[call-arg]
-    db.set("pin", seal(pin))
+    open_db(cfg).set("pin", seal(pin))
     print("ПИН сохранён (зашифрован).")
 
 

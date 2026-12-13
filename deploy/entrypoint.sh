@@ -21,4 +21,5 @@ if [ -f /data/approved_version ] && [ -f /data/src/app/main.py ]; then
 fi
 cd "$APP"
 echo "altyn-api: starting $(cat VERSION 2>/dev/null || echo dev) from $APP"
-exec uvicorn app.main:app --host 0.0.0.0 --port 8080 --proxy-headers
+# only the gateway can reach us (internal network), so its X-Forwarded-For is trusted
+exec uvicorn app.main:app --host 0.0.0.0 --port 8080 --proxy-headers --forwarded-allow-ips '*'

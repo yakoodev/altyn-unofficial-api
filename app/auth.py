@@ -30,7 +30,7 @@ def _scopes_for(token: str) -> set[str] | None:
 
 
 def require(scope: str = "read"):
-    async def dep(request: Request) -> None:
+    async def dep(request: Request) -> set[str]:
         ip = _client_ip(request)
         now = time.monotonic()
         if _banned_until.get(ip, 0) > now:
@@ -42,7 +42,7 @@ def require(scope: str = "read"):
         if scopes is not None:
             if scope not in scopes:
                 raise HTTPException(403, f"key lacks scope '{scope}'")
-            return
+            return scopes
 
         q = _fails[ip]
         q.append(now)

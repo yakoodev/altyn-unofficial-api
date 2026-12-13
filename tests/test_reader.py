@@ -1,0 +1,84 @@
+"""Reader survives a network that is down at start and tells the owner about long outages."""
+import asyncio
+
+import pytest
+
+from app import reader as rmod
+
+
+class FakeClient:
+    def __init__(self, fail_connects):
+        self.fail = fail_connects
+        self.connected = False
+        self.handlers = 0
+
+    async def connect(self):
+        if self.fail:
+            self.fail -= 1
+            raise ConnectionError("proxy not up yet")
+        self.connected = True
+
+    def is_connected(self):
+        return self.connected
+
+    async def is_user_authorized(self):
+        return True
+
+    def add_event_handler(self, *a):
+        self.handlers += 1
+
+
+@pytest.fixture
+def reader(tmp_path, monkeypatch):
+    from app.db import DB
+    sent = []
+
+    async def fake_notify(text, buttons=None):
+        sent.append(text)
+        return 1
+
+    async def no_sleep(_):
+        return None
+
+    monkeypatch.setattr(rmod, "notify", fake_notify)
+    monkeypatch.setattr(rmod, "to_telethon", lambda s: "")
+    monkeypatch.setattr(rmod.asyncio, "sleep", no_sleep)
+    r = rmod.Reader(DB(tmp_path / "t.db"))
+    r.sent = sent
+    return r
+
+
+def test_start_retries_until_network_is_up(reader, monkeypatch):
+    client = FakeClient(fail_connects=2)
+    reader.client = client
+
+    async def bot(self):
+        return type("B", (), {"user_id": 1})()
+
+    async def nothing(self):
+        return None
+
+    monkeypatch.setattr(rmod.Reader, "_resolve_bot", bot)
+    monkeypatch.setattr(rmod.Reader, "catch_up", nothing)
+    monkeypatch.setattr(rmod.asyncio, "create_task", lambda c: c.close())
+    asyncio.run(reader.start())
+    assert reader.state == "connected" and client.handlers == 2
+
+
+def test_long_outage_alerts_once_and_recovers(reader, monkeypatch):
+    reader.client = FakeClient(fail_connects=0)
+    reader.client.connected = True
+    state = {"fail": True}
+
+    async def catch_up(self):
+        if state["fail"]:
+            raise ConnectionError("down")
+
+    monkeypatch.setattr(rmod.Reader, "catch_up", catch_up)
+    reader.last_ok -= rmod.OUTAGE_ALERT + 1
+    asyncio.run(reader._sync())
+    asyncio.run(reader._sync())
+    assert reader.state == "error" and len(reader.sent) == 1 and "Нет связи" in reader.sent[0]
+    state["fail"] = False
+    asyncio.run(reader._sync())
+    assert reader.state == "connected" and "восстановлена" in reader.sent[-1]

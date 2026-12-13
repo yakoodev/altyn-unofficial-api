@@ -12,10 +12,11 @@ import logging
 import re
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from decimal import Decimal
 
 from fastapi import Depends, FastAPI, HTTPException, Query
-from fastapi.responses import Response
+from fastapi.responses import FileResponse, RedirectResponse, Response
 from pydantic import BaseModel
 
 from .auth import require, require_key
@@ -45,12 +46,14 @@ updater = Updater(db, notify, edit_msg)
 STATE = {"connected": "🟢 подключён", "ok": "🟢 вход выполнен", "idle": "⚪ ещё не входил",
          "need_pin": "🔴 нужен ПИН (/pin)", "error": "🟠 ошибка входа", "logged_out": "🔴 сессия разлогинена",
          "bad_session": "🔴 сессия не читается", "bot_not_found": "🟠 бот Altyn не найден", "starting": "⚪ запуск"}
-MENU = [[("💰 Баланс", "cmd:/balance"), ("📜 Операции", "cmd:/ops")],
+MENU = [[("💰 Баланс", "cmd:/balance"), ("📜 Операции", "cmd:/ops"), ("💳 Карта", "cmd:/card")],
         [("➕ Пополнить", "cmd:/topup"), ("💸 Переводы", "cmd:/transfers")],
         [("🔄 Обновления", "cmd:/update"), ("ℹ️ Статус", "cmd:/status")]]
-TOPUP = [[("USDT TRC20", "top:usdt:trc20"), ("USDT TON", "top:usdt:ton"), ("USDT BSC", "top:usdt:bsc")],
-         [("USDT Polygon", "top:usdt:polygon"), ("USDT Arbitrum", "top:usdt:arbitrum"), ("USDT ERC20", "top:usdt:erc20")],
-         [("USDC Polygon", "top:usdc:polygon"), ("USDC BSC", "top:usdc:bsc"), ("USDC Arbitrum", "top:usdc:arbitrum")]]
+NET_NAMES = {"trc20": "TRC20 (Tron)", "ton": "TON", "bsc": "BNB Chain (BEP20)", "polygon": "Polygon",
+             "arbitrum": "Arbitrum", "erc20": "Ethereum (ERC20)"}
+TOPUP = [[("USDT · TRC20", "top:usdt:trc20"), ("USDT · TON", "top:usdt:ton"), ("USDT · BNB Chain", "top:usdt:bsc")],
+         [("USDT · Polygon", "top:usdt:polygon"), ("USDT · Arbitrum", "top:usdt:arbitrum"), ("USDT · Ethereum", "top:usdt:erc20")],
+         [("USDC · Polygon", "top:usdc:polygon"), ("USDC · BNB Chain", "top:usdc:bsc"), ("USDC · Arbitrum", "top:usdc:arbitrum")]]
 
 
 async def cmd_help(_arg: str):
@@ -58,7 +61,7 @@ async def cmd_help(_arg: str):
             "Сюда приходят: выданные коды 3DS и реквизиты, запросы переводов (с кнопкой подтверждения), "
             "новые версии сервиса, проблемы с сессией и ПИНом.\n\n"
             "/status — состояние · /balance — баланс · /ops — операции\n"
-            "/topup — адреса пополнения · /transfers — переводы · /card — обновить реквизиты\n"
+            "/topup — адреса пополнения · /transfers — переводы · /card — реквизиты карты\n"
             "<code>/pin 1234</code> — ПИН мини-аппа · <code>/phone +65…</code> — телефон для покупок\n"
             "/update — проверить обновления", MENU)
 
@@ -147,15 +150,18 @@ async def cmd_topup(_arg: str):
 
 async def cb_topup(arg: str, mid: int):
     coin, _, net = arg.partition(":")
-    await edit_msg(mid, f"➕ <b>{esc(coin.upper())} {esc(net.upper())}</b>\n⏳ Получаю адрес…", TOPUP)
+    title = f"{esc(coin.upper())} · {esc(NET_NAMES.get(net, net.upper()))}"
+    await edit_msg(mid, f"➕ <b>{title}</b>\n⏳ Получаю адрес…", TOPUP)
     try:
         d = await miniapp.deposit_crypto(coin, net)
-        text = (f"➕ <b>{esc(coin.upper())} · {esc(net.upper())}</b>\n"
+        rate = re.sub(r"[^\d.,]", "", str(d["rate_rub"])).replace(",", ".")
+        text = (f"➕ <b>{title}</b>\n"
                 f"Адрес: <code>{esc(d['address'])}</code>\n"
-                f"Курс: <b>{esc(d['rate_rub'])}</b> за 1 {esc(coin.upper())} · {now()}\n"
-                f"<i>Отправляй только {esc(coin.upper())} в сети {esc(net.upper())}, иначе деньги потеряются.</i>")
+                f"Курс: <b>{rub(rate) if rate else esc(d['rate_rub'])}</b> за 1 {esc(coin.upper())} · {now()}\n"
+                f"<i>Отправляй только {esc(coin.upper())} и только в сети {esc(NET_NAMES.get(net, net))}, "
+                f"иначе деньги потеряются. Зачисление в рублях по курсу на момент поступления.</i>")
     except Exception as e:
-        text = f"➕ <b>{esc(coin.upper())} {esc(net.upper())}</b>\n⚠️ Не получилось: {err_text(e)}"
+        text = f"➕ <b>{title}</b>\n⚠️ Не получилось: {err_text(e)}"
     await edit_msg(mid, text, TOPUP)
 
 
@@ -177,14 +183,77 @@ async def cmd_update(_arg: str):
     return await updater.check(manual=True)
 
 
-async def cmd_card(_arg: str):
-    try:
+CARD_TTL = 300  # seconds the requisites message stays in the chat
+
+
+def _secret(v) -> str:
+    """Hidden until tapped, copied by tapping again."""
+    return f"<tg-spoiler><code>{esc(v)}</code></tg-spoiler>" if v else "—"
+
+
+async def _card_text(refresh: bool) -> str:
+    last4 = None
+    stored = db.keys("card:")
+    if stored and not refresh:
+        last4 = stored[0].split(":", 1)[1]
+        c = {"last4": last4, **unseal(db.get(f"card:{last4}"))}
+    else:
         c = await miniapp.refresh_card_secret()
-        return (f"💳 <b>Реквизиты карты ··{esc(c['last4'])} обновлены</b>\n"
-                f"Срок: {esc(c['expiry'])} · держатель: {esc(c['holder'])}\n"
-                f"Адрес: {esc(c['address'].get('city'))}, {esc(c['address'].get('country'))}")
+    a = c.get("address") or {}
+    phone = db.get("purchase_phone")
+    try:
+        acc = (await miniapp.accounts())[0].get("account_number")
+    except Exception:
+        acc = None
+    pan = " ".join(c["pan"][i:i + 4] for i in range(0, len(c["pan"]), 4))
+    return "\n".join([
+        f"💳 <b>Карта ··{esc(c['last4'])}</b>" + (" · перечитана из мини-аппа" if refresh or not stored else ""),
+        f"Номер: {_secret(pan)}",
+        f"Срок: {_secret(c.get('expiry'))} · CVV: {_secret(c.get('cvv'))}",
+        f"Держатель: {_secret(c.get('holder'))}",
+        "",
+        "<b>Billing-адрес</b>",
+        f"Улица: {_secret(a.get('addressLine'))}",
+        f"Город: {_secret(a.get('city'))} · индекс: {_secret(a.get('postalCode'))}",
+        f"Страна: {_secret(a.get('country'))}",
+        "",
+        f"Телефон для покупок: {_secret(unseal(phone)) if phone else 'не задан (/phone)'}",
+        f"Счёт Алтына: {_secret(acc)}",
+        "",
+        f"<i>Сообщение сотрётся через {CARD_TTL // 60} мин · {now()}</i>",
+    ])
+
+
+CARD_BUTTONS = [[("🗑 Убрать сейчас", "card:hide"), ("🔄 Перечитать из мини-аппа", "card:refresh")]]
+
+
+async def _card_send(refresh: bool, mid: int | None = None):
+    try:
+        text = await _card_text(refresh)
     except Exception as e:
         return f"⚠️ Реквизиты не прочитались: {err_text(e)}"
+    if mid:
+        await edit_msg(mid, text, CARD_BUTTONS)
+    else:
+        mid = await notify(text, CARD_BUTTONS)
+    if mid:
+        asyncio.get_running_loop().call_later(CARD_TTL, lambda: asyncio.ensure_future(_card_hide(mid)))
+    return None
+
+
+async def _card_hide(mid: int) -> None:
+    await edit_msg(mid, f"💳 <i>Реквизиты скрыты · {now()}.</i> /card — показать снова.")
+
+
+async def cmd_card(_arg: str):
+    return await _card_send(refresh=False)
+
+
+async def cb_card(arg: str, mid: int):
+    if arg == "hide":
+        await _card_hide(mid)
+        return None
+    return await _card_send(refresh=True, mid=mid)
 
 
 @asynccontextmanager
@@ -195,7 +264,7 @@ async def lifespan(_app: FastAPI):
             commands={"/start": cmd_help, "/help": cmd_help, "/status": cmd_status, "/balance": cmd_balance,
                       "/ops": cmd_ops, "/topup": cmd_topup, "/transfers": cmd_transfers, "/pin": cmd_pin,
                       "/phone": cmd_phone, "/card": cmd_card, "/update": cmd_update},
-            callbacks={"upd": updater.approve, "skip": updater.skip, "top": cb_topup,
+            callbacks={"upd": updater.approve, "skip": updater.skip, "top": cb_topup, "card": cb_card,
                        "trok": transfers.confirm, "trno": transfers.reject},
             on_claim=updater.check)),
         asyncio.create_task(updater.loop()),
@@ -249,8 +318,44 @@ def _mini(fn):
 # --- v1: compatible with the old API (bot messages) -----------------------
 @app.get("/health")
 async def health():
-    return {"ok": reader.state == "connected", "telegram": reader.state,
-            "miniapp": miniapp.state, "bot": db.get("bot_username"), "version": current_version()}
+    synced = int(db.get("updated_at", "0") or 0)
+    out = {"ok": reader.state == "connected", "telegram": reader.state,
+           "miniapp": miniapp.state, "bot": db.get("bot_username"), "version": current_version(),
+           "last_sync_ago": int(time.time() - reader.last_ok)}
+    if reader.last_error:
+        out["telegram_error"] = reader.last_error[:200]
+    if synced:
+        out["last_bot_message_ago"] = int(time.time()) - synced
+    return out
+
+
+WEB = Path(__file__).parent / "web"
+WEB_HEADERS = {"Content-Security-Policy": "default-src 'self'; img-src 'self' data: blob:; frame-ancestors 'none'; "
+                                          "base-uri 'none'; form-action 'self'",
+               "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-cache"}
+
+
+@app.get("/", include_in_schema=False)
+async def root():
+    return RedirectResponse("/ui")
+
+
+@app.get("/ui", include_in_schema=False)
+async def web_ui():
+    return FileResponse(WEB / "index.html", headers=WEB_HEADERS)
+
+
+@app.get("/ui/{name}", include_in_schema=False)
+async def web_asset(name: str):
+    if name not in ("app.js", "app.css"):
+        raise HTTPException(404)
+    return FileResponse(WEB / name, headers=WEB_HEADERS)
+
+
+@app.get("/v2/me")
+async def me(scopes: set = Depends(require_key)):
+    """What this key may do (used by the web UI)."""
+    return {"scopes": sorted(scopes), "version": current_version()}
 
 
 @app.get("/balance", dependencies=[Depends(require_key)])

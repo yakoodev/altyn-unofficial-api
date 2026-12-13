@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Altyn API</title>
+<link rel="stylesheet" href="/ui/app.css">
+</head>
+<body>
+<div id="login" class="login" hidden>
+  <form id="login-form" class="card login-card">
+    <h1>Altyn API</h1>
+    <p class="muted">Вход по API-ключу. Ключ хранится только в этой вкладке и пропадёт, когда она закроется.</p>
+    <input id="key" type="password" autocomplete="off" placeholder="API-ключ" required>
+    <button type="submit" class="primary">Войти</button>
+    <p id="login-error" class="error" hidden></p>
+  </form>
+</div>
+
+<div id="app" hidden>
+  <header class="top">
+    <div class="brand">Altyn API <span id="version" class="muted"></span></div>
+    <nav id="tabs" class="tabs"></nav>
+    <button id="logout" class="ghost" title="Выйти">Выйти</button>
+  </header>
+
+  <main>
+    <section data-tab="overview">
+      <div class="grid2">
+        <div class="card">
+          <div class="label">Баланс</div>
+          <div id="balance" class="big">—</div>
+          <div id="health" class="muted small"></div>
+        </div>
+        <div class="card">
+          <div class="label">Код 3DS</div>
+          <div id="code" class="code">······</div>
+          <div class="row">
+            <button id="code-get" class="primary">Получить код</button>
+            <button id="code-copy" class="ghost" hidden>Скопировать</button>
+          </div>
+          <div id="code-note" class="muted small">Код выдаётся один раз. Владельцу придёт сообщение о выдаче.</div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="row between"><div class="label">Операции</div>
+          <select id="ops-filter">
+            <option value="">Все</option><option value="deposit">Пополнения</option>
+            <option value="withdraw">Списания</option><option value="transfer_out">Переводы</option>
+          </select></div>
+        <div id="ops" class="list"></div>
+        <button id="ops-more" class="ghost wide" hidden>Ещё</button>
+      </div>
+    </section>
+
+    <section data-tab="topup" hidden>
+      <div class="card">
+        <div class="label">Пополнение криптой</div>
+        <div class="row">
+          <select id="coin"><option value="usdt">USDT</option><option value="usdc">USDC</option></select>
+          <select id="network"></select>
+          <button id="topup-get" class="primary">Показать адрес</button>
+        </div>
+        <div id="topup" class="topup" hidden>
+          <div class="label">Адрес</div>
+          <div class="row"><code id="addr" class="addr"></code><button class="ghost copy" data-copy="addr">Скопировать</button></div>
+          <div class="label">Курс</div><div id="rate" class="big small-big"></div>
+          <p class="warn small">Отправляй только эту монету и только в этой сети, иначе деньги потеряются.</p>
+        </div>
+      </div>
+    </section>
+
+    <section data-tab="card" hidden>
+      <div class="card">
+        <div class="label">Карта</div>
+        <div id="cards" class="list"></div>
+        <p class="muted small">Реквизиты показываются по кнопке. Владельцу придёт сообщение о выдаче.</p>
+      </div>
+    </section>
+
+    <section data-tab="transfer" hidden>
+      <div class="card">
+        <div class="label">Перевод на Алтын</div>
+        <form id="tr-form" class="stack">
+          <input id="tr-phone" placeholder="Телефон получателя, +7…" required>
+          <input id="tr-amount" type="number" min="0.01" step="0.01" placeholder="Сумма, ₽" required>
+          <button class="primary" type="submit">Запросить перевод</button>
+        </form>
+        <p class="muted small">Деньги уйдут только после кнопки «Подтвердить» в боте у владельца аккаунта.</p>
+        <div id="tr-status"></div>
+      </div>
+      <div class="card"><div class="label">Последние запросы из этой вкладки</div><div id="tr-list" class="list"></div></div>
+    </section>
+  </main>
+</div>
+
+<div id="drawer" class="drawer" hidden>
+  <div class="drawer-body card">
+    <div class="row between"><div class="label" id="d-title">Операция</div><button id="d-close" class="ghost">✕</button></div>
+    <div id="d-content"></div>
+  </div>
+</div>
+<div id="toast" class="toast" hidden></div>
+<script src="/ui/app.js"></script>
+</body>
+</html>

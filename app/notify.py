@@ -32,7 +32,7 @@ COMMANDS = [  # shown in Telegram's command menu
     ("ops", "Последние операции"),
     ("topup", "Адреса для пополнения криптой"),
     ("transfers", "Последние переводы"),
-    ("card", "Обновить реквизиты карты"),
+    ("card", "Реквизиты карты (сотрутся через 5 мин)"),
     ("pin", "Задать ПИН мини-аппа: /pin 1234"),
     ("phone", "Телефон для покупок: /phone +65…"),
     ("update", "Проверить обновления"),
@@ -108,6 +108,11 @@ async def edit(message_id: int | None, text: str, buttons: Buttons = None) -> bo
     except Exception as e:
         log.warning("edit failed: %s", e)
         return False
+
+
+async def delete(message_id: int | None) -> None:
+    if enabled() and message_id:
+        await _delete(_owner_chat, message_id)
 
 
 async def _delete(chat: int, message_id: int) -> None:

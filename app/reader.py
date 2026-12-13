@@ -9,17 +9,22 @@ import asyncio
 import logging
 import time
 
-from telethon import TelegramClient, events, types
+from telethon import TelegramClient, errors, events, types
 from telethon.sessions import StringSession
 
 from .config import settings
 from .db import DB
 from .netproxy import telethon_proxy
+from .fmt import esc
 from .notify import notify
 from .parse import parse_altyn_message
 from .session import to_telethon
 
 log = logging.getLogger("altyn.reader")
+
+AUTH_GONE = (errors.AuthKeyUnregisteredError, errors.SessionRevokedError, errors.UserDeactivatedError,
+             errors.AuthKeyDuplicatedError, errors.SessionExpiredError)
+OUTAGE_ALERT = 600  # seconds without a successful sync before the owner hears about it
 
 
 class Reader:
@@ -28,32 +33,90 @@ class Reader:
         self.client: TelegramClient | None = None
         self.bot: types.InputPeerUser | None = None
         self.state = "starting"
+        self.last_error = ""
+        self.last_ok = time.time()
+        self.alerted = False
         self.new_code = asyncio.Event()
 
     async def start(self) -> None:
+        """Connect and keep the connection alive forever. Network/proxy trouble is retried
+        with backoff; only a revoked or unreadable session stops it (the owner is told)."""
         try:
             session = StringSession(to_telethon(settings.tg_session))
         except Exception:
             self.state = "bad_session"
             await notify("🔴 <b>TG_SESSION не читается.</b> Запусти настройку заново: "
-                         "docker compose run --rm altyn-api setup")
+                         "<code>docker compose run --rm altyn-api setup</code>")
             return
-        self.client = TelegramClient(session, settings.tg_api_id, settings.tg_api_hash,
-                                     proxy=telethon_proxy(settings.tg_proxy))
-        await self.client.connect()
-        if not await self.client.is_user_authorized():
-            self.state = "logged_out"
-            await notify("🔴 <b>Telegram-сессия разлогинена.</b> Войди заново: <code>docker compose run --rm altyn-api setup</code>")
-            return
-        self.bot = await self._resolve_bot()
-        if self.bot is None:
-            self.state = "bot_not_found"
-            return
+        delay = 5
+        while True:
+            try:
+                if self.client is None:
+                    self.client = TelegramClient(session, settings.tg_api_id, settings.tg_api_hash,
+                                                 proxy=telethon_proxy(settings.tg_proxy),
+                                                 connection_retries=5, retry_delay=3, auto_reconnect=True)
+                await self.client.connect()
+                if not await self.client.is_user_authorized():
+                    return await self._logged_out()
+                self.bot = await self._resolve_bot()
+                if self.bot is None:
+                    self.state = "bot_not_found"
+                    await notify("🔴 <b>Не нашёл диалог с ботом Altyn.</b> Укажи ALTYN_BOT_USERNAME в настройке.")
+                    return
+                break
+            except AUTH_GONE:
+                return await self._logged_out()
+            except Exception as e:
+                self.state = "connecting"
+                self.last_error = f"{type(e).__name__}: {e}"
+                log.warning("telegram connect failed (retry in %ss): %s", delay, self.last_error)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 120)
         self.client.add_event_handler(self._on_message, events.NewMessage(chats=[self.bot.user_id], incoming=True))
         self.client.add_event_handler(self._on_message, events.MessageEdited(chats=[self.bot.user_id], incoming=True))
-        await self.catch_up()
-        self.state = "connected"
+        await self._sync()
         asyncio.create_task(self._poll_loop())
+
+    async def _logged_out(self) -> None:
+        self.state = "logged_out"
+        await notify("🔴 <b>Telegram-сессия разлогинена или отозвана.</b> API отдаёт только сохранённые данные. "
+                     "Войди заново: <code>docker compose run --rm altyn-api setup</code>")
+
+    async def _sync(self) -> None:
+        """One catch-up; tracks health and tells the owner about a long outage and the recovery."""
+        try:
+            if not self.client.is_connected():
+                await self.client.connect()
+            await self.catch_up()
+        except AUTH_GONE:
+            await self._logged_out()
+            raise
+        except Exception as e:
+            self.state = "error"
+            self.last_error = f"{type(e).__name__}: {e}"
+            log.warning("catch-up failed: %s", self.last_error)
+            down = time.time() - self.last_ok
+            if down > OUTAGE_ALERT and not self.alerted:
+                self.alerted = await notify(f"🟠 <b>Нет связи с Telegram уже {int(down // 60)} мин.</b> "
+                                            f"Коды 3DS не придут, пока связь не вернётся.\n"
+                                            f"<code>{esc(self.last_error[:200])}</code>") is not None
+            return
+        self.state = "connected"
+        self.last_ok = time.time()
+        self.last_error = ""
+        if self.alerted:
+            self.alerted = False
+            await notify("🟢 <b>Связь с Telegram восстановлена.</b>")
+
+    async def _poll_loop(self) -> None:
+        while True:
+            await asyncio.sleep(settings.poll_seconds)
+            try:
+                await self._sync()
+            except AUTH_GONE:
+                return
+            except Exception:
+                log.exception("sync crashed")
 
     async def _resolve_bot(self) -> types.InputPeerUser | None:
         if settings.altyn_bot_username:
@@ -79,18 +142,6 @@ class Reader:
             msgs.append(m)
         for m in reversed(msgs):
             await self._apply(m)
-
-    async def _poll_loop(self) -> None:
-        while True:
-            await asyncio.sleep(settings.poll_seconds)
-            try:
-                if not self.client.is_connected():
-                    await self.client.connect()
-                await self.catch_up()
-                self.state = "connected"
-            except Exception as e:  # keep running; /health shows the state
-                log.warning("catch-up failed: %s", e)
-                self.state = "error"
 
     async def _on_message(self, event) -> None:
         await self._apply(event.message)
