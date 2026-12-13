@@ -1,17 +1,54 @@
+# altyn-api has no direct internet: its only way out is the `egress` proxy with an allowlist
+# (Telegram, Altyn, GitHub for updates, PyPI for dependencies). See deploy/egress/allowlist.
+#
+#   docker compose build
+#   docker compose run --rm altyn-api setup     # one-time wizard
+#   docker compose up -d
 services:
   altyn-api:
     build: .
     image: altyn-unofficial-api
     restart: unless-stopped
-    env_file: .env
+    environment:
+      TG_PROXY: http://egress:8888
+      HTTPS_PROXY: http://egress:8888
+      HTTP_PROXY: http://egress:8888
+      NO_PROXY: localhost,127.0.0.1
     volumes:
       - altyn-data:/data
-    ports:
-      - "127.0.0.1:8080:8080"   # put a reverse proxy with TLS in front
+    networks: [internal]
+    depends_on: [egress]
     read_only: true
     tmpfs: [/tmp]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+
+  egress:
+    build: deploy/egress
+    restart: unless-stopped
+    networks: [internal, outside]
+    read_only: true
+    tmpfs: [/tmp, /run/tinyproxy, /var/log/tinyproxy]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  # The API port is published by a tiny relay that sits on both networks, so altyn-api itself
+  # never joins a network with internet access.
+  gateway:
+    image: alpine/socat:1.8.0.0
+    restart: unless-stopped
+    command: TCP-LISTEN:8080,fork,reuseaddr TCP:altyn-api:8080
+    ports:
+      - "127.0.0.1:8080:8080"   # put a TLS reverse proxy (nginx/caddy) in front
+    networks: [internal, outside]
+    depends_on: [altyn-api]
+    read_only: true
+    cap_drop: [ALL]
+
+networks:
+  internal:
+    internal: true
+  outside: {}
 
 volumes:
   altyn-data:

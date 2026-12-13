@@ -25,6 +25,15 @@ CREATE TABLE IF NOT EXISTS codes (
     issued_at INTEGER                      -- set once handed out; a code is issued only once
 );
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS transfers (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at INTEGER NOT NULL,
+    phone      TEXT NOT NULL,
+    amount     TEXT NOT NULL,             -- rubles as a decimal string
+    status     TEXT NOT NULL,             -- pending | confirmed | submitted | needs_step | rejected | expired | failed
+    result     TEXT,                      -- last mini-app response (json)
+    updated_at INTEGER
+);
 """
 
 
@@ -59,6 +68,26 @@ class DB:
         sql += " ORDER BY at DESC, msg_id DESC LIMIT ?"
         args.append(limit)
         return [dict(r) for r in self.conn.execute(sql, args)]
+
+    def add_transfer(self, phone: str, amount: str) -> int:
+        now = int(time.time())
+        cur = self.conn.execute(
+            "INSERT INTO transfers(created_at, phone, amount, status, updated_at) VALUES(?,?,?,?,?)",
+            (now, phone, amount, "pending", now))
+        return int(cur.lastrowid)
+
+    def transfer(self, tid: int) -> dict | None:
+        row = self.conn.execute("SELECT * FROM transfers WHERE id=?", (tid,)).fetchone()
+        return dict(row) if row else None
+
+    def set_transfer(self, tid: int, status: str, result: str | None = None, expect: str | None = None) -> bool:
+        """Update status; with `expect`, only if the current status matches (no double confirm)."""
+        sql = "UPDATE transfers SET status=?, result=COALESCE(?, result), updated_at=? WHERE id=?"
+        args: list = [status, result, int(time.time()), tid]
+        if expect:
+            sql += " AND status=?"
+            args.append(expect)
+        return self.conn.execute(sql, args).rowcount == 1
 
     def add_code(self, msg_id: int, at: int, code: str) -> None:
         self.conn.execute("INSERT OR IGNORE INTO codes(msg_id,at,code) VALUES(?,?,?)", (msg_id, at, code))

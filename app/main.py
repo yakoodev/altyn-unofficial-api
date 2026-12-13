@@ -14,20 +14,26 @@ from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.responses import Response
+from pydantic import BaseModel
 
 from .auth import require, require_key
 from .config import settings
 from .db import DB
 from .miniapp import MiniApp, MiniAppError, PinProblem
-from .notify import command_loop, notify
+from .notify import attach_db, bot_loop, notify
 from .reader import Reader
 from .secretbox import seal, unseal
+from .transfers import Transfers, public as transfer_public
+from .updater import Updater, current_version
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 db = DB(settings.db_path)
+attach_db(db)
 reader = Reader(db)
 miniapp = MiniApp(db, reader)
+transfers = Transfers(db, miniapp, notify)
+updater = Updater(db, notify)
 
 
 # --- owner bot commands ----------------------------------------------------
@@ -55,7 +61,12 @@ async def cmd_phone(arg: str) -> str:
 
 
 async def cmd_status(_arg: str) -> str:
-    return f"Telegram: {reader.state}; мини-апп: {miniapp.state}; бот Altyn: {db.get('bot_username')}"
+    return (f"Версия: {current_version()}\nTelegram: {reader.state}\nМини-апп: {miniapp.state}\n"
+            f"Бот Altyn: {db.get('bot_username')}\nПИН задан: {'да' if db.get('pin') else 'нет'}")
+
+
+async def cmd_update(_arg: str) -> str | None:
+    return await updater.check(manual=True)
 
 
 async def cmd_card(_arg: str) -> str:
@@ -70,13 +81,18 @@ async def cmd_card(_arg: str) -> str:
 async def lifespan(_app: FastAPI):
     tasks = [
         asyncio.create_task(reader.start()),
-        asyncio.create_task(command_loop({"/pin": cmd_pin, "/phone": cmd_phone,
-                                          "/status": cmd_status, "/card": cmd_card})),
+        asyncio.create_task(bot_loop(
+            commands={"/start": cmd_status, "/status": cmd_status, "/pin": cmd_pin,
+                      "/phone": cmd_phone, "/card": cmd_card, "/update": cmd_update},
+            callbacks={"upd": updater.approve, "skip": updater.skip,
+                       "trok": transfers.confirm, "trno": transfers.reject})),
+        asyncio.create_task(updater.loop()),
     ]
     yield
     for t in tasks:
         t.cancel()
-    await reader.client.disconnect()
+    if reader.client:
+        await reader.client.disconnect()
 
 
 app = FastAPI(title="Altyn unofficial API", lifespan=lifespan)
@@ -111,7 +127,9 @@ def _mini(fn):
         except PinProblem as e:
             raise HTTPException(503, f"mini-app locked: {e.detail}")
         except MiniAppError as e:
-            raise HTTPException(502, {"miniapp_status": e.status, "detail": e.detail})
+            # the mini-app's own "not found / not available" answers are client errors, not outages
+            code = 404 if e.status in (400, 404) else 502
+            raise HTTPException(code, {"miniapp_status": e.status, "detail": e.detail})
     return wrapper
 
 
@@ -119,7 +137,7 @@ def _mini(fn):
 @app.get("/health")
 async def health():
     return {"ok": reader.state == "connected", "telegram": reader.state,
-            "miniapp": miniapp.state, "bot": db.get("bot_username")}
+            "miniapp": miniapp.state, "bot": db.get("bot_username"), "version": current_version()}
 
 
 @app.get("/balance", dependencies=[Depends(require_key)])
@@ -234,6 +252,29 @@ async def v2_cards():
             "display_rate", "display_commission_percent", "display_processing_limits",
             "apple_pay_available", "google_pay_available")
     return [{k: c.get(k) for k in keep} for c in await miniapp.cards()]
+
+
+class TransferIn(BaseModel):
+    phone: str
+    amount: float
+
+
+@app.post("/v2/transfers", dependencies=[Depends(require("transfer"))])
+async def v2_transfer_create(body: TransferIn):
+    """Ask for a transfer to another Altyn wallet. Money moves only after the account
+    owner presses Confirm in the instance bot; poll GET /v2/transfers/{id} for the result."""
+    try:
+        return await transfers.request(body.phone, body.amount)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/v2/transfers/{tid}", dependencies=[Depends(require("transfer"))])
+async def v2_transfer_get(tid: int):
+    t = db.transfer(tid)
+    if not t:
+        raise HTTPException(404, "no such transfer")
+    return transfer_public(t)
 
 
 @app.get("/v2/card/{last4}/secret", dependencies=[Depends(require("card"))])

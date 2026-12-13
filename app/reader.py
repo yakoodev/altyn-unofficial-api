@@ -8,13 +8,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from urllib.parse import urlparse
 
 from telethon import TelegramClient, events, types
 from telethon.sessions import StringSession
 
 from .config import settings
 from .db import DB
+from .netproxy import telethon_proxy
 from .notify import notify
 from .parse import parse_altyn_message
 from .session import to_telethon
@@ -25,17 +25,21 @@ log = logging.getLogger("altyn.reader")
 class Reader:
     def __init__(self, db: DB):
         self.db = db
-        proxy = None
-        if settings.tg_proxy:
-            u = urlparse(settings.tg_proxy)
-            proxy = ("socks5", u.hostname, u.port, True, u.username, u.password)
-        self.client = TelegramClient(StringSession(to_telethon(settings.tg_session)),
-                                     settings.tg_api_id, settings.tg_api_hash, proxy=proxy)
+        self.client: TelegramClient | None = None
         self.bot: types.InputPeerUser | None = None
         self.state = "starting"
         self.new_code = asyncio.Event()
 
     async def start(self) -> None:
+        try:
+            session = StringSession(to_telethon(settings.tg_session))
+        except Exception:
+            self.state = "bad_session"
+            await notify("Altyn API: TG_SESSION не читается. Запусти настройку заново: "
+                         "docker compose run --rm altyn-api setup")
+            return
+        self.client = TelegramClient(session, settings.tg_api_id, settings.tg_api_hash,
+                                     proxy=telethon_proxy(settings.tg_proxy))
         await self.client.connect()
         if not await self.client.is_user_authorized():
             self.state = "logged_out"

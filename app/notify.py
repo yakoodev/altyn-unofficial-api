@@ -1,22 +1,40 @@
-"""The instance's own bot (Bot API): messages to the account owner and owner commands.
+"""The instance's own bot (Bot API): messages and buttons for the account owner, and commands.
 
-Only the chat NOTIFY_CHAT_ID is listened to; everyone else is ignored.
+Only the owner's chat (NOTIFY_CHAT_ID) is served. Until it is set, the bot accepts exactly one
+`/start <code>` with the one-time code printed by the setup wizard (BOT_CLAIM_CODE) and stores
+that chat as the owner's.
+
 Commands:
-  /pin 1234        - set the mini-app PIN (the message is deleted right away)
-  /phone +65...    - phone for purchases with the foreign card
-  /status          - state of Telegram and the mini-app
-  /card            - re-read card requisites from the mini-app (shows only last 4 digits)
+  /pin 1234      mini-app PIN (the message is deleted right away)
+  /phone +65...  phone for purchases with the foreign card (deleted right away)
+  /status        state of Telegram, the mini-app and the version
+  /card          re-read card requisites (shows only the last 4 digits)
+  /update        check for a new release now
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+from typing import Awaitable, Callable
 
 import httpx
 
 from .config import settings
 
 log = logging.getLogger("altyn.bot")
+
+Handler = Callable[[str], Awaitable[str | None]]
+
+_owner_chat: int = settings.notify_chat_id
+_db = None  # set by attach_db(); keeps the claimed chat id across restarts
+
+
+def attach_db(db) -> None:
+    global _db, _owner_chat
+    _db = db
+    if not _owner_chat:
+        _owner_chat = int(db.get("owner_chat_id", "0") or 0)
 
 
 def _client(timeout: float = 15) -> httpx.AsyncClient:
@@ -28,45 +46,75 @@ def _api(method: str) -> str:
 
 
 def enabled() -> bool:
-    return bool(settings.notify_bot_token and settings.notify_chat_id)
+    return bool(settings.notify_bot_token and _owner_chat)
 
 
-async def notify(text: str) -> None:
+async def _call(method: str, payload: dict) -> dict:
+    async with _client() as c:
+        r = await c.post(_api(method), json=payload)
+        return r.json()
+
+
+async def notify(text: str, buttons: list[tuple[str, str]] | None = None) -> int | None:
+    """Send to the owner. buttons: [(label, callback_data)] in one row. Returns message_id."""
     if not enabled():
         log.info("notify (bot off): %s", text)
-        return
+        return None
+    payload: dict = {"chat_id": _owner_chat, "text": text, "disable_web_page_preview": True}
+    if buttons:
+        payload["reply_markup"] = {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in buttons]]}
     try:
-        async with _client() as c:
-            await c.post(_api("sendMessage"), json={"chat_id": settings.notify_chat_id, "text": text})
+        res = await _call("sendMessage", payload)
+        return res.get("result", {}).get("message_id")
     except Exception as e:
         log.warning("notify failed: %s", e)
+        return None
 
 
-async def command_loop(handlers) -> None:
-    """Long-poll getUpdates and dispatch /commands from the owner's chat to handlers[cmd](arg)."""
-    if not enabled():
+async def _drop_buttons(message_id: int, note: str | None = None) -> None:
+    try:
+        await _call("editMessageReplyMarkup", {"chat_id": _owner_chat, "message_id": message_id,
+                                               "reply_markup": {"inline_keyboard": []}})
+        if note:
+            await _call("sendMessage", {"chat_id": _owner_chat, "text": note,
+                                        "reply_parameters": {"message_id": message_id}})
+    except Exception as e:
+        log.warning("drop buttons: %s", e)
+
+
+async def bot_loop(commands: dict[str, Handler], callbacks: dict[str, Handler]) -> None:
+    """Long-poll getUpdates. Commands from the owner's chat go to commands[cmd](arg);
+    button presses with data "prefix:arg" go to callbacks[prefix](arg)."""
+    global _owner_chat
+    if not settings.notify_bot_token:
         return
     offset = 0
     async with _client(timeout=70) as c:
         while True:
             try:
-                r = await c.get(_api("getUpdates"), params={"timeout": 50, "offset": offset,
-                                                            "allowed_updates": '["message"]'})
+                r = await c.get(_api("getUpdates"), params={
+                    "timeout": 50, "offset": offset,
+                    "allowed_updates": json.dumps(["message", "callback_query"])})
                 for upd in r.json().get("result", []):
                     offset = upd["update_id"] + 1
-                    msg = upd.get("message") or {}
-                    if msg.get("chat", {}).get("id") != settings.notify_chat_id:
+                    if "callback_query" in upd:
+                        await _on_callback(upd["callback_query"], callbacks)
                         continue
+                    msg = upd.get("message") or {}
+                    chat = msg.get("chat", {}).get("id")
                     text = (msg.get("text") or "").strip()
-                    if not text.startswith("/"):
+                    if not _owner_chat:
+                        await _try_claim(chat, text)
+                        continue
+                    if chat != _owner_chat or not text.startswith("/"):
                         continue
                     cmd, _, arg = text.partition(" ")
                     cmd = cmd.split("@")[0].lower()
                     if cmd in ("/pin", "/phone"):  # secrets: don't keep them in the chat
-                        await c.post(_api("deleteMessage"),
-                                     json={"chat_id": settings.notify_chat_id, "message_id": msg["message_id"]})
-                    h = handlers.get(cmd)
-                    reply = await h(arg.strip()) if h else "Команды: /pin, /phone, /status, /card"
+                        await _call("deleteMessage", {"chat_id": chat, "message_id": msg["message_id"]})
+                    h = commands.get(cmd)
+                    reply = await h(arg.strip()) if h else (
+                        "Команды: /status, /pin 1234, /phone +65…, /card, /update")
                     if reply:
                         await notify(reply)
             except asyncio.CancelledError:
@@ -74,3 +122,31 @@ async def command_loop(handlers) -> None:
             except Exception as e:
                 log.warning("bot loop: %s", e)
                 await asyncio.sleep(5)
+
+
+async def _try_claim(chat: int | None, text: str) -> None:
+    global _owner_chat
+    code = settings.bot_claim_code
+    if not chat or not code or text.strip() != f"/start {code}":
+        return
+    _owner_chat = chat
+    if _db is not None:
+        _db.set("owner_chat_id", str(chat))
+    await notify("Готово: этот чат привязан как чат хозяина аккаунта. /status — состояние сервиса.")
+    log.info("owner chat claimed")
+
+
+async def _on_callback(q: dict, callbacks: dict[str, Handler]) -> None:
+    chat = q.get("message", {}).get("chat", {}).get("id")
+    try:
+        await _call("answerCallbackQuery", {"callback_query_id": q["id"]})
+    except Exception:
+        pass
+    if chat != _owner_chat:
+        return
+    prefix, _, arg = (q.get("data") or "").partition(":")
+    h = callbacks.get(prefix)
+    if not h:
+        return
+    note = await h(arg)
+    await _drop_buttons(q["message"]["message_id"], note)

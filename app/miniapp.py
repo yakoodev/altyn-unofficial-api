@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -23,7 +24,8 @@ from .secretbox import seal, unseal
 
 log = logging.getLogger("altyn.miniapp")
 
-HDR = {"X-Brand-Slug": "altyn", "Accept": "application/json"}
+HDR = {"X-Brand-Slug": "altyn", "Accept": "application/json",
+       "Origin": "https://lk.altyn.one", "Referer": "https://lk.altyn.one/"}
 CRYPTO_NETS = {"trc20": "", "ton": "ton", "bsc": "bsc", "bep20": "bsc", "polygon": "polygon",
                "ethereum": "ethereum", "erc20": "ethereum", "arbitrum": "arbitrum"}
 
@@ -45,6 +47,7 @@ class MiniApp:
         self.http = httpx.AsyncClient(base_url=settings.miniapp_api, headers=HDR, timeout=30)
         self.token: str | None = None
         self.state = "idle"  # idle | ok | need_pin | error
+        self._login_failed_at = 0.0
         self._lock = asyncio.Lock()
 
     # --- PIN and secrets -------------------------------------------------
@@ -79,11 +82,15 @@ class MiniApp:
             self.state = "need_pin"
             await notify("Altyn API: ПИН мини-аппа не задан. Пришли его командой /pin 1234.")
             raise PinProblem(0, "no PIN")
+        # after a failed login wait a bit instead of asking Telegram for a webview on every request
+        if self.state == "error" and time.time() - self._login_failed_at < 60:
+            raise MiniAppError(503, "mini-app login failed recently, retry in a minute")
 
         r = await self.http.post("/auth/from-telegram/", json={"init_data": await self._init_data()})
         body = r.json()
         if r.status_code != 200 or not body.get("session"):
             self.state = "error"
+            self._login_failed_at = time.time()
             raise MiniAppError(r.status_code, body)
         await self.verify_pin(body["session"])
         log.info("mini-app login ok")
