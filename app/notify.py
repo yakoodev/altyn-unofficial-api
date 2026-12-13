@@ -82,7 +82,7 @@ async def _drop_buttons(message_id: int, note: str | None = None) -> None:
         log.warning("drop buttons: %s", e)
 
 
-async def bot_loop(commands: dict[str, Handler], callbacks: dict[str, Handler]) -> None:
+async def bot_loop(commands: dict[str, Handler], callbacks: dict[str, Handler], on_claim=None) -> None:
     """Long-poll getUpdates. Commands from the owner's chat go to commands[cmd](arg);
     button presses with data "prefix:arg" go to callbacks[prefix](arg)."""
     global _owner_chat
@@ -104,7 +104,8 @@ async def bot_loop(commands: dict[str, Handler], callbacks: dict[str, Handler]) 
                     chat = msg.get("chat", {}).get("id")
                     text = (msg.get("text") or "").strip()
                     if not _owner_chat:
-                        await _try_claim(chat, text)
+                        if await _try_claim(chat, text) and on_claim:
+                            asyncio.create_task(on_claim())
                         continue
                     if chat != _owner_chat or not text.startswith("/"):
                         continue
@@ -124,16 +125,17 @@ async def bot_loop(commands: dict[str, Handler], callbacks: dict[str, Handler]) 
                 await asyncio.sleep(5)
 
 
-async def _try_claim(chat: int | None, text: str) -> None:
+async def _try_claim(chat: int | None, text: str) -> bool:
     global _owner_chat
     code = settings.bot_claim_code
     if not chat or not code or text.strip() != f"/start {code}":
-        return
+        return False
     _owner_chat = chat
     if _db is not None:
         _db.set("owner_chat_id", str(chat))
     await notify("Готово: этот чат привязан как чат хозяина аккаунта. /status — состояние сервиса.")
     log.info("owner chat claimed")
+    return True
 
 
 async def _on_callback(q: dict, callbacks: dict[str, Handler]) -> None:

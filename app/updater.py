@@ -61,8 +61,10 @@ def changes(cur: str, new: str) -> str:
     except subprocess.CalledProcessError:
         log_ = []
     lines = log_[:15] + ([f"... и ещё {len(log_) - 15}"] if len(log_) > 15 else [])
-    base = settings.repo_url.removesuffix(".git")
-    return "\n".join(lines) + f"\n\nВсе изменения: {base}/compare/{cur}...{new}"
+    text = "\n".join(lines)
+    if settings.repo_url.startswith("https://github.com/"):
+        text += f"\n\nВсе изменения: {settings.repo_url.removesuffix('.git')}/compare/{cur}...{new}"
+    return text
 
 
 def _req_hash(path: Path) -> str:
@@ -103,10 +105,11 @@ class Updater:
             diff = await asyncio.to_thread(changes, cur, tag)
         except Exception as e:
             diff = f"(список изменений не получен: {e})"
-        await self.notify(f"Вышла новая версия Altyn API: {tag} (сейчас {cur}).\n\n{diff}\n\n"
-                          "Код поменяется только после твоего нажатия.",
-                          [("Обновить", f"upd:{tag}"), ("Пропустить", f"skip:{tag}")])
-        self.db.set("update_offered", tag)
+        sent = await self.notify(f"Вышла новая версия Altyn API: {tag} (сейчас {cur}).\n\n{diff}\n\n"
+                                 "Код поменяется только после твоего нажатия.",
+                                 [("Обновить", f"upd:{tag}"), ("Пропустить", f"skip:{tag}")])
+        if sent:  # not delivered (no owner chat yet) -> offer again on the next check
+            self.db.set("update_offered", tag)
         return None
 
     async def loop(self) -> None:

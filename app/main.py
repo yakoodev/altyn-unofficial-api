@@ -27,6 +27,7 @@ from .transfers import Transfers, public as transfer_public
 from .updater import Updater, current_version
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)  # its request lines contain the bot token
 
 db = DB(settings.db_path)
 attach_db(db)
@@ -85,7 +86,8 @@ async def lifespan(_app: FastAPI):
             commands={"/start": cmd_status, "/status": cmd_status, "/pin": cmd_pin,
                       "/phone": cmd_phone, "/card": cmd_card, "/update": cmd_update},
             callbacks={"upd": updater.approve, "skip": updater.skip,
-                       "trok": transfers.confirm, "trno": transfers.reject})),
+                       "trok": transfers.confirm, "trno": transfers.reject},
+            on_claim=updater.check)),
         asyncio.create_task(updater.loop()),
     ]
     yield
