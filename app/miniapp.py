@@ -126,12 +126,26 @@ class MiniApp:
         self.state = "ok"
 
     # --- requests --------------------------------------------------------
+    async def _send(self, method: str, path: str, **kw) -> httpx.Response:
+        """One request; a dropped connection is retried once, but only for GET: a POST may move money."""
+        headers = {"Authorization": f"Bearer {self.token}"}
+        try:
+            return await self.http.request(method, path, headers=headers, **kw)
+        except httpx.TimeoutException:
+            raise  # already waited long enough
+        except httpx.TransportError as e:
+            if method != "GET":
+                raise
+            log.warning("mini-app connection failed (%s), retrying", type(e).__name__)
+            await asyncio.sleep(1)
+            return await self.http.request(method, path, headers=headers, **kw)
+
     async def _req(self, method: str, path: str, *, raw: bool = False, **kw):
         async with self._lock:
             if not self.token:
                 await self.login()
         for attempt in (1, 2):
-            r = await self.http.request(method, path, headers={"Authorization": f"Bearer {self.token}"}, **kw)
+            r = await self._send(method, path, **kw)
             if r.status_code in (401, 403) and attempt == 1:
                 try:
                     body = r.json()

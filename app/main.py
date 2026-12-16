@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from decimal import Decimal
 
+import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, RedirectResponse, Response
 from pydantic import BaseModel
@@ -313,6 +314,9 @@ def _mini(fn):
             # the mini-app's own "not found / not available" answers are client errors, not outages
             code = 404 if e.status in (400, 404) else 502
             raise HTTPException(code, {"miniapp_status": e.status, "detail": e.detail})
+        except httpx.HTTPError as e:  # only the type: the message may contain a private link
+            logging.getLogger("altyn.api").warning("mini-app unreachable: %s", type(e).__name__)
+            raise HTTPException(503, f"mini-app unreachable: {type(e).__name__}")
     return wrapper
 
 

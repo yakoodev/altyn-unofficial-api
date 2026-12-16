@@ -96,3 +96,30 @@ def test_old_database_gets_the_new_column(tmp_path):
     for _ in range(2):  # the second start finds the column in place
         db = DB(tmp_path / "old.sqlite3")
     assert db.take_code(0, 10**10, "x")["code"] == "999999" and db.repeat_code(0, 60, "x")["code"] == "999999"
+
+
+def test_miniapp_connection_drop(port, monkeypatch):
+    import asyncio
+
+    import httpx
+
+    calls, fail = [], [1]
+
+    def answer(request):
+        calls.append(request.method)
+        if len(calls) <= fail[0]:
+            raise httpx.ProxyError("500 Unable to connect")
+        return httpx.Response(200, json={"results": [{"currency": "RUB", "balance": "5.00"}], "next": None})
+
+    monkeypatch.setattr(main.miniapp, "http", httpx.AsyncClient(
+        base_url="http://altyn.test", transport=httpx.MockTransport(answer)))
+    monkeypatch.setattr(main.miniapp, "token", "t")
+    assert get(port, "/v2/balance", "readkey") == (200, {"accounts": [{"currency": "RUB", "balance": 5.0}]})
+    assert len(calls) == 2
+    calls.clear()
+    fail[0] = 99  # still down: a clear 503, not a crash
+    assert get(port, "/v2/balance", "readkey") == (503, {"detail": "mini-app unreachable: ProxyError"})
+    calls.clear()
+    with pytest.raises(httpx.ProxyError):  # a POST may move money: never repeated
+        asyncio.run(main.miniapp._send("POST", "/confirm/", json={}))
+    assert calls == ["POST"]
