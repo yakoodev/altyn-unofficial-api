@@ -55,3 +55,44 @@ def test_dropped_client_does_not_burn_the_code(port):
     main.db.add_code(2, int(time.time()), "654321")
     time.sleep(2)  # the abandoned request wakes up here at the latest
     assert get(port, "/code", "readkey")[1]["code"] == "654321"
+
+
+def test_lost_answer_can_be_repeated_with_the_same_request(port, monkeypatch):
+    told = []
+
+    async def notify(text, buttons=None):
+        told.append(text)
+
+    monkeypatch.setattr(main, "notify", notify)
+    main.db.add_code(3, int(time.time()), "111222")
+    ask = "/code?since=0&request=order-1-abc"
+    assert get(port, ask, "readkey")[1]["code"] == "111222"
+    assert get(port, ask, "readkey")[1]["code"] == "111222"
+    assert len(told) == 1
+    # anyone else still gets nothing: another request, no request, another key
+    assert get(port, "/code?request=order-2-abc", "readkey")[1] == {"code": None}
+    assert get(port, "/code", "readkey")[1] == {"code": None}
+    assert get(port, ask, "cardkey")[1] == {"code": None}
+    # a newer `since` never brings back the old code
+    assert get(port, f"/code?since={int(time.time()) + 5}&request=order-1-abc", "readkey")[1] == {"code": None}
+    assert get(port, "/code?request=short", "readkey")[0] == 422
+    main.db.conn.execute("UPDATE codes SET issued_at = issued_at - 121")
+    assert get(port, ask, "readkey")[1] == {"code": None}
+
+
+def test_code_given_without_request_is_never_repeated(port):
+    main.db.add_code(4, int(time.time()), "333444")
+    assert get(port, "/code", "readkey")[1]["code"] == "333444"
+    assert get(port, "/code?request=order-3-abc", "readkey")[1] == {"code": None}
+
+
+def test_old_database_gets_the_new_column(tmp_path):
+    import sqlite3
+    old = sqlite3.connect(tmp_path / "old.sqlite3")
+    old.execute("CREATE TABLE codes (msg_id INTEGER PRIMARY KEY, at INTEGER NOT NULL, code TEXT NOT NULL, issued_at INTEGER)")
+    old.execute("INSERT INTO codes VALUES (1, 1, '999999', NULL)")
+    old.commit()
+    old.close()
+    for _ in range(2):  # the second start finds the column in place
+        db = DB(tmp_path / "old.sqlite3")
+    assert db.take_code(0, 10**10, "x")["code"] == "999999" and db.repeat_code(0, 60, "x")["code"] == "999999"

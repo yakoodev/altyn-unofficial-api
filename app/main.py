@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import hashlib
 import json
 import logging
 import re
@@ -384,14 +385,25 @@ def _later(coro) -> None:
     task.add_done_callback(_background.discard)
 
 
+CODE_REPEAT = 120  # seconds during which the same `request` gets its code again
+
+
 @app.get("/code", dependencies=[Depends(require_key)])
-async def code(request: Request, since: int = 0, wait: int = Query(0, ge=0, le=120)):
-    """3DS code: lives code_ttl_seconds and is handed out once; the owner is told about each issue."""
+async def code(request: Request, since: int = 0, wait: int = Query(0, ge=0, le=120),
+               request_id: str | None = Query(None, alias="request", min_length=8, max_length=100)):
+    """3DS code: lives code_ttl_seconds and is handed out once; the owner is told about each issue.
+
+    `request` (optional, a random string, new for every code you wait for) makes a retry safe: if the
+    answer was lost on the way, the same key with the same `request` gets the same code for 2 more minutes.
+    """
+    to = request_id and hashlib.sha256(f"{request.headers['authorization']}\n{request_id}".encode()).hexdigest()
     deadline = time.monotonic() + wait
     while True:
         if await request.is_disconnected():  # nobody to answer: keep the code for the retry
             return {"code": None}
-        got = db.take_code(since, settings.code_ttl_seconds)
+        if to and (got := db.repeat_code(since, CODE_REPEAT, to)):
+            return {"code": got["code"], "at": got["at"]}
+        got = db.take_code(since, settings.code_ttl_seconds, to)
         if got:
             # in the background: a slow Bot API must not delay the code
             _later(notify(f"🔐 <b>Выдан код 3DS</b> по API · пришёл в {when(got['at'], '%H:%M:%S')}"))

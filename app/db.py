@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS codes (
     msg_id    INTEGER PRIMARY KEY,
     at        INTEGER NOT NULL,
     code      TEXT NOT NULL,
-    issued_at INTEGER                      -- set once handed out; a code is issued only once
+    issued_at INTEGER,                     -- set once handed out; a code is issued only once
+    issued_to TEXT                         -- who may ask for it again (hash of API key + request id)
 );
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS transfers (
@@ -43,6 +44,8 @@ class DB:
         self.conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
+        if "issued_to" not in [r["name"] for r in self.conn.execute("PRAGMA table_info(codes)")]:
+            self.conn.execute("ALTER TABLE codes ADD COLUMN issued_to TEXT")  # databases before v0.1.3
 
     def get(self, k: str, default: str | None = None) -> str | None:
         row = self.conn.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone()
@@ -104,8 +107,8 @@ class DB:
     def add_code(self, msg_id: int, at: int, code: str) -> None:
         self.conn.execute("INSERT OR IGNORE INTO codes(msg_id,at,code) VALUES(?,?,?)", (msg_id, at, code))
 
-    def take_code(self, since: int, ttl: int) -> dict | None:
-        """Newest unissued code newer than `since` and younger than ttl; marks it issued."""
+    def take_code(self, since: int, ttl: int, to: str | None = None) -> dict | None:
+        """Newest unissued code newer than `since` and younger than ttl; marks it issued (to `to`)."""
         now = int(time.time())
         row = self.conn.execute(
             "SELECT * FROM codes WHERE issued_at IS NULL AND at >= ? AND at >= ? ORDER BY at DESC LIMIT 1",
@@ -113,5 +116,14 @@ class DB:
         ).fetchone()
         if not row:
             return None
-        cur = self.conn.execute("UPDATE codes SET issued_at=? WHERE msg_id=? AND issued_at IS NULL", (now, row["msg_id"]))
+        cur = self.conn.execute("UPDATE codes SET issued_at=?, issued_to=? WHERE msg_id=? AND issued_at IS NULL",
+                                (now, to, row["msg_id"]))
         return dict(row) if cur.rowcount == 1 else None
+
+    def repeat_code(self, since: int, window: int, to: str) -> dict | None:
+        """The code already handed out to `to` in the last `window` seconds."""
+        row = self.conn.execute(
+            "SELECT * FROM codes WHERE issued_to=? AND issued_at >= ? AND at >= ? ORDER BY at DESC LIMIT 1",
+            (to, int(time.time()) - window, since),
+        ).fetchone()
+        return dict(row) if row else None
