@@ -10,6 +10,8 @@ with the same formats:
   new (since 2026-11-15), signed header line:
         "−1 997,61 ₽ (29,55 SGD) · PAYPAL *235391J8BL"
         "Покупка · Долларовая ··7951 · Доступно 1 591 ₽"
+  declined, no money moved:
+        "Не прошла: 932,16 ₽ (1 700 JPY) · BOOTH"
 """
 from __future__ import annotations
 
@@ -17,7 +19,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Literal, Optional
 
-Kind = Literal["deposit", "debit", "code", "balance"]
+Kind = Literal["deposit", "debit", "code", "balance", "declined"]
 
 
 @dataclass
@@ -41,6 +43,7 @@ CODE_RE = re.compile(r"код подтверждения(?:\s*3DS)?:\s*(\d{4,8})
 LOOSE_CODE_RE = re.compile(r"(?:код|code|парол|password|otp)[^\d\n]{0,40}?(?<![·•*\d])(\d{4,8})(?!\d)", re.I)
 CODE_WORD_RE = re.compile(r"3-?D-?S|подтвержд|confirm|verif", re.I)
 BARE_CODE_RE = re.compile(r"(?:^|[:\n—])[ \t]*(\d{4,8})[ \t]*(?=$|[\n.!])", re.M)
+DECLINED_RE = re.compile(r"^\s*Не прош(?:ла|ёл|ло|ли)\b", re.I)
 CARD_RE = re.compile(r"Карта\s*[•·*.\s]*?(\d{4})", re.I)
 MERCHANT_RE = re.compile(r"Карта\s*[•·*.\s]*?\d{4}\s*·\s*([^·\n]+?)\s*·\s*(\d[\d\s.,]*?)\s*([A-Z]{3})\b")
 
@@ -114,6 +117,9 @@ def parse_altyn_message(text: str) -> Optional[AltynEvent]:
     code = CODE_RE.search(text)
     if code:
         return AltynEvent("code", code=code.group(1))
+
+    if DECLINED_RE.search(text):
+        return AltynEvent("declined")  # known and not an operation
 
     bal = BALANCE_RE.search(text)
     balance_kop = parse_kopecks(bal.group(1)) if bal else None

@@ -95,3 +95,29 @@ def test_unknown_format_alerts_owner_once(reader):
     reader.format_alert_at = 0
     asyncio.run(reader._apply(old))
     assert len(reader.sent) == 1  # history read on first start is not reported
+
+
+def test_message_lost_before_a_live_one_is_still_read(reader):
+    """Live delivery of #3 must not hide #2, which was lost while the link was down."""
+    import datetime as dt
+    now = dt.datetime.now(dt.timezone.utc)
+    text = lambda n, bal: f"−{n} ₽ (1 USD) · SHOP{n}\nПокупка · Карта ··1111 · Доступно {bal} ₽"
+    chat = [type("M", (), {"message": text(i, 1000 - i), "date": now, "id": i})() for i in (1, 2, 3)]
+
+    class Client:
+        def iter_messages(self, bot, min_id, limit):
+            async def gen():
+                for m in reversed(self.visible):
+                    if m.id > min_id:
+                        yield m
+            return gen()
+
+    reader.client = Client()
+    reader.client.visible = chat[:1]
+    asyncio.run(reader.catch_up())
+    asyncio.run(reader._on_message(type("E", (), {"message": chat[2]})()))
+    reader.client.visible = chat
+    asyncio.run(reader.catch_up())
+    assert [o["msg_id"] for o in reader.db.operations(10, None)] == [3, 2, 1]
+    asyncio.run(reader._on_message(type("E", (), {"message": chat[0]})()))  # edited old message
+    assert reader.db.get("balance_kop") == str(997 * 100) and reader.db.get("last_msg_id") == "3"

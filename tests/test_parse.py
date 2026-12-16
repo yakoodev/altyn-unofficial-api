@@ -67,3 +67,17 @@ def test_loose_code_ignores_card_mask_and_operations():
     ev = parse_altyn_message("−1 997,61 ₽ (29,55 SGD) · PAYPAL *235391J8BL\nПокупка · Долларовая ··7951 · Доступно 1 591 ₽")
     assert ev.kind == "debit"
     assert parse_altyn_message("Ваш код подтверждения 3DS: 482913").extra == {}
+
+
+def test_declined_is_known_but_not_an_operation():
+    for text in ("Не прошла: 932,16\xa0₽ (1\xa0700\xa0JPY) · BOOTH\nПлатёж не прошёл по техническим причинам. "
+                 "Повторите позже · Долларовая ··7951",
+                 "Не прошла: 98,47\xa0₽ (1,12\xa0$) · PAYPAL\nОперация по карте отклонена · Долларовая ··7951"):
+        assert parse_altyn_message(text).kind == "declined"
+
+
+def test_debit_without_balance_or_card():
+    ev = parse_altyn_message("Списано 150.00 ₽")
+    assert (ev.kind, ev.amount_kop, ev.balance_kop, ev.last4) == ("debit", 15000, None, None)
+    ev = parse_altyn_message("−150 ₽\nКомиссия")
+    assert (ev.kind, ev.amount_kop, ev.balance_kop, ev.merchant) == ("debit", 15000, None, "Комиссия")

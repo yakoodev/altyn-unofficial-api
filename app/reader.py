@@ -137,13 +137,17 @@ class Reader:
         return None
 
     async def catch_up(self) -> None:
-        """Read everything after the cursor (on start and as a safety net to live updates)."""
+        """Read everything after the cursor (on start and as a safety net to live updates).
+
+        Only this moves the cursor: a live update proves nothing about the messages before it,
+        so each poll re-reads what came live. Storing a message twice is harmless."""
         last = int(self.db.get("last_msg_id", "0") or 0)
         msgs = []
         async for m in self.client.iter_messages(self.bot, min_id=last, limit=None if last else 200):
             msgs.append(m)
         for m in reversed(msgs):
             await self._apply(m)
+            self.db.set("last_msg_id", str(m.id))
 
     async def _unknown_format(self, text: str, why: str = "сервис его не разобрал") -> None:
         """Tell the owner the bot wrote something new, at most once in 10 minutes."""
@@ -172,7 +176,9 @@ class Reader:
                 if ev.extra.get("loose") and fresh:
                     await self._unknown_format(text, "код пойман запасным разбором, формулировка у Altyn поменялась")
             else:
-                if ev.balance_kop is not None:
+                # an older message (late, edited or re-read) must not roll the balance back
+                if ev.balance_kop is not None and m.id >= int(self.db.get("balance_msg_id", "0") or 0):
+                    self.db.set("balance_msg_id", str(m.id))
                     self.db.set("balance_kop", str(ev.balance_kop))
                     self.db.set("balance_at", str(at))
                 if ev.kind in ("deposit", "debit"):
@@ -181,6 +187,4 @@ class Reader:
                         balance_after=ev.balance_kop, merchant=ev.merchant, last4=ev.last4,
                         orig_amount=ev.orig_amount, orig_currency=ev.orig_currency, raw_text=text,
                     )
-        if m.id > int(self.db.get("last_msg_id", "0") or 0):
-            self.db.set("last_msg_id", str(m.id))
         self.db.set("updated_at", str(int(time.time())))
