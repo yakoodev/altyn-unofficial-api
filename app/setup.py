@@ -23,7 +23,7 @@ from telethon import TelegramClient
 from telethon.errors import SessionPasswordNeededError
 from telethon.sessions import StringSession
 
-from .config import CONFIG_FILE
+from .config import CONFIG_FILE, DATA_DIR
 from .netproxy import telethon_proxy
 
 ORDER = ["TG_API_ID", "TG_API_HASH", "TG_PROXY", "TG_SESSION", "ALTYN_BOT_USERNAME",
@@ -99,10 +99,9 @@ async def check_session(cfg: dict[str, str]) -> bool:
 
 
 def open_db(cfg: dict[str, str]):
-    os.environ.update({k: v for k, v in cfg.items()})
-    from .config import Settings
+    os.environ.update(cfg)  # secretbox reads SECRET_KEY from the settings on its first import
     from .db import DB
-    return DB(Settings().db_path)  # type: ignore[call-arg]
+    return DB(DATA_DIR / "altyn.sqlite3")
 
 
 def bot_setup(cfg: dict[str, str]) -> None:

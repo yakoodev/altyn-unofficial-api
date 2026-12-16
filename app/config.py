@@ -11,7 +11,8 @@ CONFIG_FILE = DATA_DIR / "config.env"
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=(".env", str(CONFIG_FILE)), extra="ignore")
+    model_config = SettingsConfigDict(env_file=(".env", str(CONFIG_FILE)), extra="ignore",
+                                      hide_input_in_errors=True)  # no secrets in logs
 
     # Telegram user session of the account owner. Lives only on the host's server.
     tg_api_id: int
@@ -62,4 +63,9 @@ class Settings(BaseSettings):
         return self.data_dir / "altyn.sqlite3"
 
 
-settings = Settings()  # type: ignore[call-arg]
+def __getattr__(name: str):
+    """`settings` is read on first use: the wizard imports this module before any config exists."""
+    if name == "settings":
+        globals()["settings"] = value = Settings()  # type: ignore[call-arg]
+        return value
+    raise AttributeError(name)
