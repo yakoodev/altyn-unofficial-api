@@ -1,5 +1,6 @@
 """Bearer-key check with scopes and a ban on brute force:
-5 bad keys in 10 minutes -> IP banned for 15 minutes."""
+5 wrong keys in 10 minutes -> IP banned for 15 minutes. A request without a key is refused
+but not counted: it guesses nothing, and a ban would lock out a valid key on the same IP."""
 from __future__ import annotations
 
 import hmac
@@ -43,6 +44,8 @@ def require(scope: str = "read"):
             if scope not in scopes:
                 raise HTTPException(403, f"key lacks scope '{scope}'")
             return scopes
+        if not token:
+            raise HTTPException(401, "bad key")
 
         q = _fails[ip]
         q.append(now)

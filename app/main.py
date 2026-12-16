@@ -15,7 +15,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from decimal import Decimal
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, RedirectResponse, Response
 from pydantic import BaseModel
 
@@ -375,14 +375,26 @@ async def operations(limit: int = Query(50, ge=1, le=500), since: int | None = N
     return {"operations": [_op_out(o) for o in db.operations(limit, since)]}
 
 
+_background: set[asyncio.Task] = set()  # asyncio itself keeps only weak references
+
+
+def _later(coro) -> None:
+    task = asyncio.create_task(coro)
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+
+
 @app.get("/code", dependencies=[Depends(require_key)])
-async def code(since: int = 0, wait: int = Query(0, ge=0, le=120)):
+async def code(request: Request, since: int = 0, wait: int = Query(0, ge=0, le=120)):
     """3DS code: lives code_ttl_seconds and is handed out once; the owner is told about each issue."""
     deadline = time.monotonic() + wait
     while True:
+        if await request.is_disconnected():  # nobody to answer: keep the code for the retry
+            return {"code": None}
         got = db.take_code(since, settings.code_ttl_seconds)
         if got:
-            await notify(f"🔐 <b>Выдан код 3DS</b> по API · пришёл в {when(got['at'], '%H:%M:%S')}")
+            # in the background: a slow Bot API must not delay the code
+            _later(notify(f"🔐 <b>Выдан код 3DS</b> по API · пришёл в {when(got['at'], '%H:%M:%S')}"))
             return {"code": got["code"], "at": got["at"]}
         left = deadline - time.monotonic()
         if left <= 0:
