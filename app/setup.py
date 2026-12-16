@@ -192,7 +192,8 @@ def main() -> int:
     keys_setup(cfg)
     save(cfg)
     pin_setup(cfg)
-    print("\nГотово. Запуск: docker compose up -d   Проверка: curl http://127.0.0.1:8080/health")
+    port = os.environ.get("ALTYN_PORT") or "8080"
+    print(f"\nГотово. Запуск: docker compose up -d   Проверка: curl http://127.0.0.1:{port}/health")
     return 0
 
 
