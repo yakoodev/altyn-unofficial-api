@@ -30,6 +30,11 @@ CRYPTO_NETS = {"trc20": "", "ton": "ton", "bsc": "bsc", "bep20": "bsc", "polygon
                "ethereum": "ethereum", "erc20": "ethereum", "arbitrum": "arbitrum"}
 
 
+# Altyn sometimes refuses a correct PIN for a while (2026-12-17: about half an hour, in its own app too),
+# so a refused PIN is tried again after these pauses before the owner is asked for a new one.
+PIN_RETRY = (5 * 60, 30 * 60, 60 * 60)
+
+
 class MiniAppError(Exception):
     def __init__(self, status: int, detail: Any):
         super().__init__(f"{status}: {detail}")
@@ -47,8 +52,8 @@ class MiniApp:
         self.http = httpx.AsyncClient(base_url=settings.miniapp_api, headers=HDR, timeout=30)
         self.token: str | None = None
         self.state = "idle"  # idle | ok | need_pin | error
-        self._login_failed_at = 0.0
-        self._pin_refusals = 0  # refusals in a row that did not cost a PIN attempt
+        self._retry_at = 0.0  # no login before this time
+        self._pin_refusals = 0  # in a row
         self._lock = asyncio.Lock()
 
     # --- PIN and secrets -------------------------------------------------
@@ -60,6 +65,7 @@ class MiniApp:
         if not re.fullmatch(r"\d{4,8}", pin):
             raise ValueError("PIN must be 4-8 digits")
         self.db.set("pin", seal(pin))
+        self._pin_refusals, self._retry_at = 0, 0.0
         if self.state == "need_pin":
             self.state = "idle"
 
@@ -84,14 +90,14 @@ class MiniApp:
             await notify("🔑 <b>ПИН мини-аппа не задан.</b> Пришли его: <code>/pin 1234</code>")
             raise PinProblem(0, "ПИН мини-аппа не задан: /pin 1234")
         # after a failed login wait a bit instead of asking Telegram for a webview on every request
-        if self.state == "error" and time.time() - self._login_failed_at < 60:
-            raise MiniAppError(503, "вход в мини-апп только что не удался, повтор через минуту")
+        if (pause := self._retry_at - time.time()) > 0:
+            raise MiniAppError(503, f"вход в мини-апп не удался, повтор через {int(pause // 60) + 1} мин")
 
         r = await self.http.post("/auth/from-telegram/", json={"init_data": await self._init_data()})
         body = r.json()
         if r.status_code != 200 or not body.get("session"):
             self.state = "error"
-            self._login_failed_at = time.time()
+            self._retry_at = time.time() + 60
             raise MiniAppError(r.status_code, body)
         await self.verify_pin(body["session"])
         log.info("mini-app login ok")
@@ -116,18 +122,21 @@ class MiniApp:
                 self.state = "error"
                 raise MiniAppError(v.status_code, "verify-pin server error")
             if v.status_code != 200:
-                # the PIN is wrong only if the refusal cost an attempt; otherwise keep it and retry later
                 left = (await self.http.get("/auth/pin-status/", headers=auth)).json().get("pin_remaining_attempts")
-                before = st.get("pin_remaining_attempts")
-                log.warning("verify-pin refused: HTTP %s %s, attempts %s -> %s",
-                            v.status_code, v.text[:300].replace(pin, "***"), before, left)
+                log.warning("verify-pin refused: HTTP %s %s, attempts %s -> %s", v.status_code,
+                            v.text[:300].replace(pin, "***"), st.get("pin_remaining_attempts"), left)
+                self.token = None
                 self._pin_refusals += 1
-                if left is not None and left == before and self._pin_refusals < 3:
-                    self.token = None
+                # always leave the owner at least two attempts
+                if left is not None and int(left) > 2 and self._pin_refusals <= len(PIN_RETRY):
+                    pause = PIN_RETRY[self._pin_refusals - 1]
                     self.state = "error"
-                    self._login_failed_at = time.time()
-                    raise MiniAppError(503, "Алтын временно не принял ПИН, повтор через минуту")
-                self._pin_refusals = 0
+                    self._retry_at = time.time() + pause
+                    if self._pin_refusals == 1:
+                        await notify("🟠 <b>Алтын не принял ПИН мини-аппа.</b> Бывает, что это временный сбой у них, "
+                                     f"попробую ещё раз через {pause // 60} мин. Если ты менял ПИН, пришли новый: "
+                                     "<code>/pin 1234</code>")
+                    raise MiniAppError(503, f"Алтын не принял ПИН, повтор через {pause // 60} мин")
                 self.state = "need_pin"
                 self.db.delete("pin")
                 await notify("🔴 <b>ПИН мини-аппа не подошёл</b> (возможно, его сменили). "

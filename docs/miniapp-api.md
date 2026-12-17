@@ -18,6 +18,8 @@
    - `GET /auth/pin-status/` показывает `pin_verified`, `pin_recently_confirmed` и
      `pin_remaining_attempts`. **Перед любой попыткой ввода ПИНа смотреть
      `pin_remaining_attempts`.**
+   - Верный ПИН иногда временно отклоняется (17.12.2026, около получаса, в самом приложении тоже).
+     Поэтому сервис повторяет его через 5, 30 и 60 минут и останавливается, когда осталось 2 попытки.
 4. Ошибки авторизации приходят как `{detail, need_verify_pin, session_is_closed}`. При
    `session_is_closed=true` нужен новый вход.
 
