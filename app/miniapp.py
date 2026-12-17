@@ -1,8 +1,8 @@
 """Client of the Altyn mini-app backend (api.lk.altyn.one). See docs/miniapp-api.md.
 
 Login: initData from Telegram (RequestMainWebView) -> /auth/from-telegram/ -> session,
-then /auth/verify-pin/ with the stored PIN. A rejected PIN is never retried: the
-mini-app side stops and the owner is asked for a new PIN via the instance bot.
+then /auth/verify-pin/ with the stored PIN. A rejected PIN is retried
+only after long pauses (PIN_RETRY); then the owner is asked for a new one via the instance bot.
 """
 from __future__ import annotations
 
@@ -54,6 +54,7 @@ class MiniApp:
         self.state = "idle"  # idle | ok | need_pin | error
         self._retry_at = 0.0  # no login before this time
         self._pin_refusals = 0  # in a row
+        self._last_ok = time.time()  # last answered request: shows how fast the PIN unlock expires
         self._lock = asyncio.Lock()
 
     # --- PIN and secrets -------------------------------------------------
@@ -117,6 +118,7 @@ class MiniApp:
                 await notify("🔴 <b>У ПИНа мини-аппа осталась 1 попытка или меньше.</b> "
                              "Автоматический ввод остановлен, проверь ПИН вручную.")
                 raise PinProblem(0, "у ПИНа осталась 1 попытка, автоввод остановлен")
+            log.info("entering the PIN, %d s after the last answered request", time.time() - self._last_ok)
             v = await self.http.post("/auth/verify-pin/", json={"pin_code": pin}, headers=auth)
             if v.status_code >= 500:
                 self.state = "error"
@@ -189,6 +191,7 @@ class MiniApp:
                 except Exception:
                     detail = r.text[:300]
                 raise MiniAppError(r.status_code, detail)
+            self._last_ok = time.time()
             return r if raw else r.json()
 
     # --- data ------------------------------------------------------------
