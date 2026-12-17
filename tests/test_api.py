@@ -114,9 +114,14 @@ def test_miniapp_connection_drop(port, monkeypatch):
     monkeypatch.setattr(main.miniapp, "http", httpx.AsyncClient(
         base_url="http://altyn.test", transport=httpx.MockTransport(answer)))
     monkeypatch.setattr(main.miniapp, "token", "t")
-    assert get(port, "/v2/balance", "readkey") == (200, {"accounts": [{"currency": "RUB", "balance": 5.0}]})
-    assert len(calls) == 2
+    monkeypatch.setattr(main.miniapp, "_snap", None)
+    monkeypatch.setattr(main.miniapp, "_snap_retry_at", 0)
+    monkeypatch.setattr(main.miniapp, "_snap_lock", asyncio.Lock())
+    status, body = get(port, "/v2/balance", "readkey")
+    assert status == 200 and body["accounts"] == [{"currency": "RUB", "balance": 5.0}]
+    assert len(calls) == 3  # balance (repeated once) and history
     calls.clear()
+    main.miniapp._snap = None
     fail[0] = 99  # still down: a clear 503, not a crash
     assert get(port, "/v2/balance", "readkey") == (503, {"detail": "mini-app unreachable: ProxyError"})
     calls.clear()

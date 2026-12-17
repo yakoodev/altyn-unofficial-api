@@ -34,6 +34,12 @@ CRYPTO_NETS = {"trc20": "", "ton": "ton", "bsc": "bsc", "bep20": "bsc", "polygon
 # so a refused PIN is tried again after these pauses before the owner is asked for a new one.
 PIN_RETRY = (5 * 60, 30 * 60, 60 * 60)
 
+# Altyn locks the mini-app after about 5 idle minutes, so every visit costs a PIN entry. API clients may
+# poll as often as they like: the balance and the history are re-read only when something has happened.
+SETTLE = 3 * 60  # after the last message of the Altyn bot: one visit covers the 3DS code and the debit
+MAX_AGE = 12 * 3600  # a visit without any event, in case a bot message never came
+FAIL_PAUSE = 10 * 60  # no new visit after a failed one
+
 
 class MiniAppError(Exception):
     def __init__(self, status: int, detail: Any):
@@ -54,6 +60,10 @@ class MiniApp:
         self.state = "idle"  # idle | ok | need_pin | error
         self._retry_at = 0.0  # no login before this time
         self._pin_refusals = 0  # in a row
+        self._snap: dict | None = None  # balance + first history page, see snapshot()
+        self._snap_retry_at = 0.0
+        self._snap_error: Exception | None = None
+        self._snap_lock = asyncio.Lock()
         self._last_ok = time.time()  # last answered request: shows how fast the PIN unlock expires
         self._lock = asyncio.Lock()
 
@@ -66,7 +76,7 @@ class MiniApp:
         if not re.fullmatch(r"\d{4,8}", pin):
             raise ValueError("PIN must be 4-8 digits")
         self.db.set("pin", seal(pin))
-        self._pin_refusals, self._retry_at = 0, 0.0
+        self._pin_refusals, self._retry_at, self._snap_retry_at = 0, 0.0, 0.0
         if self.state == "need_pin":
             self.state = "idle"
 
@@ -203,6 +213,25 @@ class MiniApp:
         if cursor:
             params["cursor"] = cursor
         return await self._req("GET", "/transaction/", params=params)
+
+    async def snapshot(self) -> dict:
+        """{accounts, page, at}: one visit per event instead of one per API request."""
+        async with self._snap_lock:
+            now = time.time()
+            event = int(self.db.get("updated_at", "0") or 0) + SETTLE  # last bot message
+            at = self._snap["at"] if self._snap else 0
+            if self._snap and not (at < event <= now or now - at > MAX_AGE):
+                return self._snap
+            if now < self._snap_retry_at:
+                raise self._snap_error
+            try:
+                self._snap = {"accounts": await self.accounts(), "page": await self.transactions(), "at": int(now)}
+            except PinProblem:
+                raise  # Altyn was not asked; works again as soon as the owner sends the PIN
+            except (MiniAppError, httpx.HTTPError) as e:
+                self._snap_retry_at, self._snap_error = time.time() + FAIL_PAUSE, e
+                raise
+            return self._snap
 
     async def transaction(self, token: str) -> dict:
         return await self._req("GET", f"/transaction/{token}/")

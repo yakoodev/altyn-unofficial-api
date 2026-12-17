@@ -426,17 +426,28 @@ async def code(request: Request, since: int = 0, wait: int = Query(0, ge=0, le=1
 @app.get("/v2/balance", dependencies=[Depends(require_key)])
 @_mini
 async def v2_balance():
-    return {"accounts": [{"currency": a["currency"], "balance": float(a["balance"])} for a in await miniapp.accounts()]}
+    """Re-read from Altyn about 3 minutes after its bot writes something, otherwise as of `fetched_at`."""
+    snap = await miniapp.snapshot()
+    return {"accounts": [{"currency": a["currency"], "balance": float(a["balance"])} for a in snap["accounts"]],
+            "fetched_at": snap["at"]}
 
 
 @app.get("/v2/operations", dependencies=[Depends(require_key)])
 @_mini
 async def v2_operations(cursor: str | None = None, type: str | None = None, method_key: str | None = None):
-    """Mini-app history, 20 per page; pass `next_cursor` back as `cursor`."""
-    page = await miniapp.transactions(cursor, type=type, method_key=method_key)
+    """Mini-app history, 20 per page; pass `next_cursor` back as `cursor`.
+
+    The first page without filters is re-read from Altyn about 3 minutes after its bot writes something,
+    otherwise it is as of `fetched_at`. Other pages and filters go to Altyn every time: do not poll them.
+    """
+    if cursor or type or method_key:
+        page, at = await miniapp.transactions(cursor, type=type, method_key=method_key), int(time.time())
+    else:
+        snap = await miniapp.snapshot()
+        page, at = snap["page"], snap["at"]
     nxt = page.get("next")
     nxt_cursor = re.search(r"cursor=([^&]+)", nxt).group(1) if nxt and "cursor=" in nxt else None
-    return {"operations": page.get("results", []), "next_cursor": nxt_cursor}
+    return {"operations": page.get("results", []), "next_cursor": nxt_cursor, "fetched_at": at}
 
 
 @app.get("/v2/operations/{token}", dependencies=[Depends(require_key)])

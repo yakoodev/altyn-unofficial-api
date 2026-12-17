@@ -78,3 +78,47 @@ def test_last_attempt_is_never_spent(tmp_path, monkeypatch):
     with pytest.raises(mod.PinProblem):
         verify(m)
     assert not asked
+
+
+def test_polling_costs_one_visit_per_event(tmp_path, monkeypatch):
+    m, _, _ = make(tmp_path, monkeypatch, [], [5])
+    visits, clock, down = [], [1_000_000.0], []
+
+    async def accounts():
+        visits.append(clock[0])
+        if down:
+            raise httpx.ProxyError("x")
+        return []
+
+    async def transactions():
+        return {"results": []}
+
+    m.accounts, m.transactions = accounts, transactions
+    monkeypatch.setattr(mod.time, "time", lambda: clock[0])
+
+    async def poll(minutes):
+        before = len(visits)
+        for _ in range(minutes):
+            clock[0] += 60
+            try:
+                await m.snapshot()
+            except httpx.ProxyError:
+                pass
+        return len(visits) - before
+
+    async def scenario():
+        m.db.set("updated_at", str(int(clock[0] - 9999)))
+        assert await poll(1) == 1  # nothing cached yet
+        assert await poll(600) == 0  # ten quiet hours
+        m.db.set("updated_at", str(int(clock[0])))  # the 3DS code...
+        assert await poll(1) == 0
+        m.db.set("updated_at", str(int(clock[0])))  # ...and the debit a minute later
+        assert await poll(60) == 1
+        assert await poll(13 * 60) == 1  # a check without events twice a day
+        down.append(1)
+        m.db.set("updated_at", str(int(clock[0])))
+        assert await poll(33) == 4  # a failed visit is repeated every 10 minutes, not on every poll
+        down.clear()
+        assert await poll(60) == 1
+
+    asyncio.run(scenario())
