@@ -48,6 +48,7 @@ class MiniApp:
         self.token: str | None = None
         self.state = "idle"  # idle | ok | need_pin | error
         self._login_failed_at = 0.0
+        self._pin_refusals = 0  # refusals in a row that did not cost a PIN attempt
         self._lock = asyncio.Lock()
 
     # --- PIN and secrets -------------------------------------------------
@@ -115,6 +116,18 @@ class MiniApp:
                 self.state = "error"
                 raise MiniAppError(v.status_code, "verify-pin server error")
             if v.status_code != 200:
+                # the PIN is wrong only if the refusal cost an attempt; otherwise keep it and retry later
+                left = (await self.http.get("/auth/pin-status/", headers=auth)).json().get("pin_remaining_attempts")
+                before = st.get("pin_remaining_attempts")
+                log.warning("verify-pin refused: HTTP %s %s, attempts %s -> %s",
+                            v.status_code, v.text[:300].replace(pin, "***"), before, left)
+                self._pin_refusals += 1
+                if left is not None and left == before and self._pin_refusals < 3:
+                    self.token = None
+                    self.state = "error"
+                    self._login_failed_at = time.time()
+                    raise MiniAppError(503, "Алтын временно не принял ПИН, повтор через минуту")
+                self._pin_refusals = 0
                 self.state = "need_pin"
                 self.db.delete("pin")
                 await notify("🔴 <b>ПИН мини-аппа не подошёл</b> (возможно, его сменили). "
@@ -122,6 +135,7 @@ class MiniApp:
                 raise PinProblem(v.status_code, v.json())
             if v.json().get("need_change_pin"):
                 await notify("🔑 <b>Мини-апп просит сменить ПИН.</b> Смени его в приложении и пришли новый: <code>/pin 1234</code>")
+        self._pin_refusals = 0
         self.token = token
         self.state = "ok"
 
